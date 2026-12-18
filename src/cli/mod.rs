@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fit curves, embed the settings in the DNG and render a new JPEG.
+    /// Align the images, fit curves, embed the settings in the DNG and render a new JPEG.
     Fit(FitArgs),
     /// Render a scan using its embedded settings.
     Render(RenderArgs),

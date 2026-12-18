@@ -39,7 +39,7 @@ The RGB example contains a clone spot and a linear exposure gradient recorded in
 ```sh
 demo_dir=$(mktemp -d)
 cp tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
-target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --already-aligned
+target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg
 target/release/curvelab migrate-lightroom-retouching "$demo_dir/color-negative.dng"
 target/release/curvelab migrate-lightroom-gradients "$demo_dir/color-negative.dng"
 target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --method paired --force --preserve-edits
@@ -50,7 +50,7 @@ The rendered image is `$demo_dir/rendered.jpg`. For a minimal fitting example us
 
 ```sh
 cp tests/fixtures/monochrome-negative.dng "$demo_dir/monochrome-negative.dng"
-target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg --already-aligned
+target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg
 ```
 
 ## CLI
@@ -91,7 +91,7 @@ curvelab migrate-lightroom-gradients scan.dng
 curvelab fit scan.dng reference.jpg --method optimize --force --preserve-edits
 ```
 
-The refit uses the current CurveLab retouches and gradients on the uncropped linear image, then the saved rotation and crop. Geometry can be overridden with the existing fitting options. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
+The refit uses the current CurveLab retouches and gradients on the uncropped linear image, then the automatically detected rotation and crop. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
 
 ### Curve fitting
 
@@ -112,15 +112,9 @@ A neutral monochrome scan and neutral reference use one fitted gray curve. Its o
 
 ### Crop and rotation
 
-The fitter uses image features to find the scan's rotation and crop, checking both contrast polarities automatically. Geometry is relative to the stored image orientation.
+The fitter aligns the images automatically, checking both contrast polarities and detecting the scan's rotation and crop. If the images share the same full-frame geometry, fitting uses the entire scan. Geometry is relative to the stored image orientation.
 
-For a manual alignment, supply the rotation in degrees counterclockwise and the crop as normalized `[left, top, right, bottom]` bounds of the expanded rotated image.
-
-```sh
-curvelab fit scan.dng reference.jpg --rotation 0.35 --crop 0.04 0.12 0.90 0.94
-```
-
-Use `--already-aligned` when the entire DNG and reference image have matching crop and orientation. `--trim` excludes a fraction from each edge of both aligned images during fitting. The saved geometry determines the actual output crop.
+`--trim` excludes a fraction from each edge of both aligned images during fitting. The saved geometry determines the actual output crop.
 
 ## Embedded settings
 
@@ -272,7 +266,7 @@ The linear gradient uses a smoothstep transition between its zero and full point
 ## Limitations
 
 - Designed for 9–16-bit unsigned RGB and monochrome linear DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing before use.
-- Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
+- Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Fitting fails if the images cannot be aligned reliably, for example when perspective changes substantially or there is insufficient matching image structure.
 - Global RGB curves approximate color transformations. Classical healing uses an approximation, and unsupported retouch operations and other adjustments in references can leave residual differences.
 
 ## Tests

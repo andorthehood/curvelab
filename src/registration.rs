@@ -28,6 +28,7 @@ struct Similarity {
     offset: [f64; 2],
     inliers: usize,
     residual: f64,
+    full_frame_rotation: Option<f64>,
 }
 
 fn thumbnail_dimensions(width: u32, height: u32) -> Result<(u32, u32, [f64; 2])> {
@@ -197,10 +198,54 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
+/// Prefer an exact, uncropped quadrant when the matched points support it.
+fn full_frame_rotation(
+    inliers: &[Correspondence],
+    source_size: [u32; 2],
+    reference_size: [f64; 2],
+    reference_scale: f64,
+    rotation: f64,
+    residual: f64,
+) -> Result<Option<f64>> {
+    let quadrant = (rotation / 90.0).round_ties_even() * 90.0;
+    let (matrix, canvas_size) = rotation_canvas(source_size[0], source_size[1], quadrant)?;
+    let scale =
+        std::array::from_fn::<_, 2, _>(|axis| reference_size[axis] / f64::from(canvas_size[axis]));
+    // Both dimensions must agree with a common resize, allowing integer
+    // rounding of the reference width or height.
+    let width_error = (scale[1] * f64::from(canvas_size[0]) - reference_size[0]).abs();
+    let height_error = (scale[0] * f64::from(canvas_size[1]) - reference_size[1]).abs();
+    if width_error.min(height_error) > 1.0 {
+        return Ok(None);
+    }
+
+    let full_frame_residual = median(
+        inliers
+            .iter()
+            .map(|matched| {
+                let projected: [f64; 2] = std::array::from_fn(|axis| {
+                    scale[axis]
+                        * (matrix[axis][0] * matched.source[0]
+                            + matrix[axis][1] * matched.source[1]
+                            + matrix[axis][2])
+                });
+                (projected[0] - matched.target[0]).hypot(projected[1] - matched.target[1])
+            })
+            .collect(),
+    );
+    // Keep the entire scan when the exact geometry agrees within three quarters
+    // of a thumbnail pixel and is no more than half a pixel worse than the
+    // unconstrained similarity. This avoids resampling from feature location noise.
+    let supported = full_frame_residual * reference_scale <= 0.75
+        && (full_frame_residual - residual) * reference_scale <= 0.5;
+    Ok(supported.then_some(quadrant))
+}
+
 fn similarity(
     matches: &[Correspondence],
     reference_scale: f64,
     reference_size: [f64; 2],
+    source_size: [u32; 2],
 ) -> Result<Similarity> {
     let source = Vector::<Point2d>::from_iter(
         matches
@@ -328,12 +373,21 @@ fn similarity(
         scale.is_finite() && scale > 0.0 && residual * reference_scale <= 2.5,
         "Could not register images: feature positions disagree"
     );
+    let full_frame_rotation = full_frame_rotation(
+        &inliers,
+        source_size,
+        reference_size,
+        reference_scale,
+        rotation,
+        residual,
+    )?;
     Ok(Similarity {
         rotation,
         scale,
         offset,
         inliers: inliers.len(),
         residual,
+        full_frame_rotation,
     })
 }
 
@@ -343,6 +397,9 @@ fn crop_from_similarity(
     reference_size: [f64; 2],
     fit: &Similarity,
 ) -> Result<[f64; 4]> {
+    if fit.full_frame_rotation.is_some() {
+        return Ok([0.0, 0.0, 1.0, 1.0]);
+    }
     let (matrix, canvas_size) = rotation_canvas(width, height, fit.rotation)?;
     // reference = scale * (rotated_canvas - translation) + offset.
     let start =
@@ -403,7 +460,12 @@ pub fn estimate_geometry(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(f6
     let mut register = |thumbnail: &RgbImage| -> Result<(Similarity, [f64; 4])> {
         let source = detect_features(&mut detector, thumbnail, source_scale)?;
         let matches = matched_points(&source, &target)?;
-        let fit = similarity(&matches, reference_scale, reference_size)?;
+        let fit = similarity(
+            &matches,
+            reference_scale,
+            reference_size,
+            [scan.width(), scan.height()],
+        )?;
         let crop = crop_from_similarity(scan.width(), scan.height(), reference_size, &fit)?;
         Ok((fit, crop))
     };
@@ -429,7 +491,7 @@ pub fn estimate_geometry(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(f6
             "Could not register images in either contrast polarity (inverted: {negative:#}; direct: {positive:#})"
         ),
     };
-    Ok((fit.rotation, crop))
+    Ok((fit.full_frame_rotation.unwrap_or(fit.rotation), crop))
 }
 
 #[cfg(test)]
@@ -444,6 +506,7 @@ mod tests {
             offset: [-100.0, 700.0],
             inliers: MIN_INLIERS,
             residual: 0.0,
+            full_frame_rotation: None,
         };
         let crop = crop_from_similarity(500, 300, [400.0, 600.0], &fit).unwrap();
         for (actual, expected) in crop.iter().zip([1.0 / 6.0, 0.3, 5.0 / 6.0, 0.9]) {
@@ -467,15 +530,26 @@ mod tests {
         let rotated = image::imageops::rotate90(&positive);
         let reference = image::imageops::crop_imm(&rotated, 37, 53, 350, 410).to_image();
         let expected_crop = [37.0 / 430.0, 53.0 / 540.0, 387.0 / 430.0, 463.0 / 540.0];
+        let same_aspect_crop = image::imageops::crop_imm(&positive, 54, 43, 432, 344).to_image();
 
         for inverted in [false, true] {
             let scan = Rgb32FImage::from_fn(positive.width(), positive.height(), |x, y| {
                 let value = f32::from(positive.get_pixel(x, y)[0]) / 255.0;
                 image::Rgb([if inverted { 1.0 - value } else { value }; 3])
             });
+            let (rotation, crop) = estimate_geometry(&scan, &rotated).unwrap();
+            assert_eq!(rotation, -90.0);
+            assert_eq!(crop, [0.0, 0.0, 1.0, 1.0]);
+
             let (rotation, crop) = estimate_geometry(&scan, &reference).unwrap();
             assert!((rotation + 90.0).abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip(expected_crop) {
+                assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
+            }
+
+            let (rotation, crop) = estimate_geometry(&scan, &same_aspect_crop).unwrap();
+            assert!(rotation.abs() < 0.1, "{rotation}");
+            for (actual, expected) in crop.iter().zip([0.1, 0.1, 0.9, 0.9]) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
             }
         }

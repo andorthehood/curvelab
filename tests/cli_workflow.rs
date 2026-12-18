@@ -5,6 +5,7 @@ use std::{
 };
 
 use curvelab::{
+    embedded::write_settings,
     jpeg::save_jpeg,
     scan::load_dng,
     settings::{
@@ -84,7 +85,6 @@ fn color_negative_fit_migrate_refit_and_render() {
             "fit",
             "color-negative.dng",
             "color-reference.jpg",
-            "--already-aligned",
             "--method",
             "paired",
             "--output",
@@ -129,6 +129,13 @@ fn color_negative_fit_migrate_refit_and_render() {
     assert_eq!(migrated.curves, fitted.curves);
     assert_eq!(migrated.crop, fitted.crop);
     assert_eq!(migrated.rotation, fitted.rotation);
+
+    // Refitting must calculate geometry from the current image pair, even
+    // when it preserves the previously embedded retouches and gradients.
+    let mut stale_geometry = migrated;
+    stale_geometry.rotation = 180.0;
+    stale_geometry.crop = [0.1, 0.1, 0.9, 0.9];
+    write_settings(&dng, &stale_geometry, true).unwrap();
 
     run(
         directory,
@@ -193,7 +200,6 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
             "fit",
             "monochrome-negative.dng",
             "monochrome-reference.jpg",
-            "--already-aligned",
             "--method",
             "paired",
             "--output",
@@ -262,7 +268,6 @@ fn monochrome_positive_fits_ascending_curve_and_renders() {
             "fit",
             "positive.dng",
             "positive-reference.jpg",
-            "--already-aligned",
             "--output",
             "fitted.jpg",
         ],
