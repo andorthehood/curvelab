@@ -1,0 +1,73 @@
+# Contributing to CurveLab
+
+Thanks for helping improve CurveLab.
+
+## Looking for a Place to Start?
+
+Start with the [open good first issues](https://github.com/andorthehood/curvelab/labels/good%20first%20issue), which are selected as entry points for new contributors.
+
+Check the issue's assignees, recent comments, and linked pull requests. If the issue is unassigned, go ahead and start
+work, then leave a comment on the issue saying you've started. Use the issue discussion for questions about scope or setup.
+
+## Prerequisites
+
+- Rust 1.89 or newer, with Cargo and rustfmt.
+- OpenCV 4, including `imgproc`, `features2d`, and `calib3d`.
+- Clang/libclang and pkg-config or CMake for the native dependencies.
+
+Install the prerequisites using the [build instructions in the README](README.md#build).
+
+## Getting Started
+
+From the repository root, build the CLI and check that it runs.
+
+```sh
+cargo build --release --locked
+cargo run --release --locked -- --help
+```
+
+See the [CLI examples](README.md#cli) for fitting a scan, migrating Lightroom edits, rendering, and inspecting the embedded JSON.
+
+## Finding Your Way Around
+
+- [`src/cli/`](src/cli/) contains the command-line arguments and workflows.
+- [`src/fitting.rs`](src/fitting.rs) and [`src/fitting/`](src/fitting/) fit and simplify the editable tone curves.
+- [`src/settings.rs`](src/settings.rs) defines the embedded settings format and its validation.
+- [`src/renderer.rs`](src/renderer.rs) coordinates retouching, gradients, geometry, and tone curves.
+- [`src/lightroom.rs`](src/lightroom.rs) and [`src/lightroom/`](src/lightroom/) import Lightroom metadata.
+- [`src/scan.rs`](src/scan.rs), [`src/saved_patch.rs`](src/saved_patch.rs), [`src/tiff_xmp.rs`](src/tiff_xmp.rs), and [`src/embedded.rs`](src/embedded.rs) handle DNG image data, embedded patches, and settings storage.
+
+The [README](README.md) describes the processing pipeline and the editable JSON format.
+
+## Development Workflow
+
+Run checks from the repository root. Start with the relevant unit tests and run the complete release test suite before opening a pull request.
+
+```sh
+cargo fmt --all
+cargo fmt --check
+cargo test --release --locked
+```
+
+Use a test-name filter for a focused run, for example `cargo test --release --locked lightroom`.
+The tests use small synthetic images and DNG fixtures, so you can work on CurveLab without a personal collection of scans.
+
+For a refactor, preserve the current rendered pixels and settings behavior. For a change to the image processing algorithms,
+compare representative reference JPEGs and renders when possible. Run experiments on copies of your DNGs because `fit`, `set`, and the migration commands update their embedded settings.
+
+## Commits
+
+Use a short, descriptive commit summary in the imperative mood, such as `Refactor Lightroom XMP parsing helpers`.
+Keep commits focused on the issue being addressed and include relevant tests or documentation updates.
+
+## Pull Requests
+
+Include the following in your pull request.
+
+- A concise summary of what changed and why.
+- Test notes with the exact commands run.
+- Linked issues when applicable.
+- Before-and-after renders or measurements when changing image processing behavior.
+- Documentation updates when CLI behavior, public APIs, settings formats, or contributor workflows change.
+
+If you find the project useful, consider giving the repository a star on GitHub.
