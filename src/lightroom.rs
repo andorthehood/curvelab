@@ -1,4 +1,4 @@
-//! Import Lightroom's stored classical retouch operations into CurveLab's embedded settings.
+//! Import Lightroom's stored retouch operations into CurveLab's embedded settings.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -7,7 +7,11 @@ use roxmltree::Node;
 
 use crate::{
     embedded::update_settings_from_xmp,
-    settings::{RetouchMask, RetouchMode, RetouchSpot},
+    generated_patch::validate_generated_patch,
+    scan::scanner_dimensions,
+    settings::{
+        GeneratedPatch, PatchGamma, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot,
+    },
 };
 
 const CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
@@ -17,31 +21,52 @@ const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 pub struct RetouchMigration {
     pub imported_clones: usize,
     pub imported_heals: usize,
+    pub imported_generated: usize,
     pub skipped_other: usize,
     pub updated: bool,
 }
 
-/// Import classical clone and healing spots from the existing Lightroom XMP.
+/// Import clone, heal and Firefly generated removals from the existing Lightroom XMP.
 /// The source order is preserved across operation types. Empty or identical
 /// imports leave the existing list intact.
 pub fn migrate_lightroom_retouching(path: &Path, force: bool) -> Result<RetouchMigration> {
     let mut result = RetouchMigration::default();
-    let updated = update_settings_from_xmp(path, |rdf, settings| {
+    let updated = update_settings_from_xmp(path, |snapshot, rdf, settings| {
         let parsed = parse_retouch(rdf)?;
-        result.imported_clones = parsed
-            .spots
-            .iter()
-            .filter(|spot| spot.mode == RetouchMode::Clone)
-            .count();
-        result.imported_heals = parsed.spots.len() - result.imported_clones;
+        for spot in &parsed.spots {
+            match spot {
+                RetouchOperation::Clone(_) => result.imported_clones += 1,
+                RetouchOperation::Heal(_) => result.imported_heals += 1,
+                RetouchOperation::Generated(_) => result.imported_generated += 1,
+            }
+        }
         result.skipped_other = parsed.skipped_other;
-        if parsed.spots.is_empty() || parsed.spots == settings.retouches {
+        if parsed.spots.is_empty() {
             return Ok(false);
         }
+        let identical = parsed.spots == settings.retouches;
         ensure!(
-            force || settings.retouches.is_empty(),
+            identical || force || settings.retouches.is_empty(),
             "CurveLab settings already contain different retouch spots; use --force to replace them"
         );
+        if let Some(canvas) = parsed.generated_canvas {
+            ensure!(
+                scanner_dimensions(snapshot)? == canvas,
+                "Lightroom generated patch canvas does not match the decoded scanner dimensions"
+            );
+        }
+        // Validate the existing binary tables before committing a reference to
+        // them. No image bytes are rewritten by migration.
+        for (index, spot) in parsed.spots.iter().enumerate() {
+            if let RetouchOperation::Generated(patch) = spot {
+                validate_generated_patch(snapshot, patch).with_context(|| {
+                    format!("Cannot import generated retouch spot {}", index + 1)
+                })?;
+            }
+        }
+        if identical {
+            return Ok(false);
+        }
         settings.retouches = parsed.spots;
         Ok(true)
     })?;
@@ -51,8 +76,9 @@ pub fn migrate_lightroom_retouching(path: &Path, force: bool) -> Result<RetouchM
 
 #[derive(Default)]
 struct ParsedRetouch {
-    spots: Vec<RetouchSpot>,
+    spots: Vec<RetouchOperation>,
     skipped_other: usize,
+    generated_canvas: Option<[u32; 2]>,
 }
 
 fn parse_mode(kind: &str) -> Option<RetouchMode> {
@@ -222,11 +248,27 @@ fn parse_retouch_areas(areas: Node<'_, '_>) -> Result<ParsedRetouch> {
         .enumerate()
     {
         let area = resource(item)?;
-        let Some(mode) = parse_mode(required(area, "SpotType")?) else {
+        let kind = required(area, "SpotType")?;
+        let spot = if let Some(mode) = parse_mode(kind) {
+            parse_retouch_area(area, mode)
+        } else if kind.eq_ignore_ascii_case("heal_patchmatch")
+            && property(area, "fill_method")? == Some("firefly")
+        {
+            parse_generated_patch(area).and_then(|(patch, canvas)| {
+                ensure!(
+                    result
+                        .generated_canvas
+                        .is_none_or(|previous| previous == canvas),
+                    "Lightroom generated patches use different source image dimensions"
+                );
+                result.generated_canvas = Some(canvas);
+                Ok(RetouchOperation::Generated(patch))
+            })
+        } else {
             result.skipped_other += 1;
             continue;
-        };
-        let spot = parse_retouch_area(area, mode).with_context(|| {
+        }
+        .with_context(|| {
             format!(
                 "Invalid Lightroom retouch in RetouchAreas item {}",
                 index + 1
@@ -237,7 +279,7 @@ fn parse_retouch_areas(areas: Node<'_, '_>) -> Result<ParsedRetouch> {
     Ok(result)
 }
 
-fn parse_retouch_area(area: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchSpot> {
+fn parse_retouch_area(area: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchOperation> {
     let masks = structured_property(area, "Masks")?.context("Missing Lightroom retouch mask")?;
     let masks = sequence_items(masks, "Masks")?;
     ensure!(
@@ -259,7 +301,6 @@ fn parse_retouch_area(area: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchSp
     // canvas, even when EXIF orientation is set. A brush's source anchor
     // corresponds to its first dab.
     let spot = RetouchSpot {
-        mode,
         source: [
             required_number(area, "SourceX")?,
             required_number(area, "OffsetY")?,
@@ -269,7 +310,86 @@ fn parse_retouch_area(area: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchSp
         opacity: required_number(area, "Opacity")?,
     };
     spot.validate()?;
-    Ok(spot)
+    Ok(donor_operation(mode, spot))
+}
+
+fn donor_operation(mode: RetouchMode, spot: RetouchSpot) -> RetouchOperation {
+    match mode {
+        RetouchMode::Clone => RetouchOperation::Clone(spot),
+        RetouchMode::Heal => RetouchOperation::Heal(spot),
+    }
+}
+
+fn patch_remap(area: Node<'_, '_>, name: &str) -> Result<[f64; 2]> {
+    let values = required(area, name)?
+        .split(',')
+        .map(|value| number(value.trim(), name))
+        .collect::<Result<Vec<_>>>()?;
+    let [min, max, encoded_min, encoded_max] = values.as_slice() else {
+        anyhow::bail!("Invalid Lightroom generated patch {name}")
+    };
+    ensure!(
+        *encoded_min == 0.0 && *encoded_max == 1.0,
+        "Unsupported Lightroom generated patch output range in {name}"
+    );
+    Ok([*min, *max])
+}
+
+fn patch_coordinate(area: Node<'_, '_>, name: &str) -> Result<u32> {
+    required(area, name)?
+        .parse()
+        .with_context(|| format!("Invalid Lightroom generated patch {name}"))
+}
+
+fn parse_generated_patch(area: Node<'_, '_>) -> Result<(GeneratedPatch, [u32; 2])> {
+    ensure!(
+        required(area, "pm_source_type")? == "full"
+            && patch_coordinate(area, "pm_whole_image_left")? == 0
+            && patch_coordinate(area, "pm_whole_image_top")? == 0,
+        "Unsupported Lightroom generated patch coordinate space"
+    );
+    ensure!(
+        required_number(area, "pm_black_level")? == 0.0,
+        "Unsupported Lightroom generated patch black level"
+    );
+    let gamma = match required(area, "pm_gamma_type")? {
+        "0" => PatchGamma::Linear,
+        "1" => PatchGamma::Srgb,
+        value => anyhow::bail!("Unsupported Lightroom generated patch gamma {value}"),
+    };
+    ensure!(
+        patch_remap(area, "pm_mask_remap_info")? == [0.0, 1.0],
+        "Unsupported Lightroom generated mask remap"
+    );
+    let patch = GeneratedPatch {
+        patch_digest: required(area, "pm_patch")?.to_ascii_uppercase(),
+        mask_digest: required(area, "pm_patch_mask")?.to_ascii_uppercase(),
+        target: [
+            patch_coordinate(area, "pm_target_left")?,
+            patch_coordinate(area, "pm_target_top")?,
+            patch_coordinate(area, "pm_target_right")?,
+            patch_coordinate(area, "pm_target_bottom")?,
+        ],
+        remap: [
+            patch_remap(area, "pm_remap_info_0")?,
+            patch_remap(area, "pm_remap_info_1")?,
+            patch_remap(area, "pm_remap_info_2")?,
+        ],
+        gamma,
+        opacity: required_number(area, "Opacity")?,
+    };
+    // Bounds are in the uncropped scanner pixel space. The binary loader
+    // also checks these bounds against the decoded scan and table dimensions.
+    let canvas = [
+        patch_coordinate(area, "pm_whole_image_right")?,
+        patch_coordinate(area, "pm_whole_image_bottom")?,
+    ];
+    ensure!(
+        patch.target[2] <= canvas[0] && patch.target[3] <= canvas[1],
+        "Lightroom generated patch extends past its source image"
+    );
+    patch.validate()?;
+    Ok((patch, canvas))
 }
 
 fn parse_ellipse(mask: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchMask> {
@@ -351,7 +471,7 @@ fn parse_retouch_info(info: Node<'_, '_>) -> Result<ParsedRetouch> {
     Ok(result)
 }
 
-fn parse_legacy_retouch(text: &str) -> Result<Option<RetouchSpot>> {
+fn parse_legacy_retouch(text: &str) -> Result<Option<RetouchOperation>> {
     let mut fields = BTreeMap::new();
     for field in text.split(',') {
         let (key, value) = field
@@ -379,7 +499,6 @@ fn parse_legacy_retouch(text: &str) -> Result<Option<RetouchSpot>> {
     };
     let radius = read("radius")?;
     let spot = RetouchSpot {
-        mode,
         source: [read("sourceX")?, read("sourceY")?],
         mask: RetouchMask::Ellipse {
             destination: [read("centerX")?, read("centerY")?],
@@ -397,7 +516,7 @@ fn parse_legacy_retouch(text: &str) -> Result<Option<RetouchSpot>> {
             .unwrap_or(1.0),
     };
     spot.validate()?;
-    Ok(Some(spot))
+    Ok(Some(donor_operation(mode, spot)))
 }
 
 #[cfg(test)]
@@ -411,6 +530,14 @@ mod tests {
         );
         let doc = Document::parse(&xml)?;
         parse_retouch(doc.root_element())
+    }
+
+    fn donor(spot: &RetouchOperation) -> (&RetouchSpot, RetouchMode) {
+        match spot {
+            RetouchOperation::Clone(spot) => (spot, RetouchMode::Clone),
+            RetouchOperation::Heal(spot) => (spot, RetouchMode::Heal),
+            RetouchOperation::Generated(_) => panic!("Expected donor operation"),
+        }
     }
 
     const MODERN_CLONE: &str = r#"
@@ -445,8 +572,105 @@ mod tests {
           </r:Description>
         </r:li>"#;
 
+    const GENERATED: &str = r#"
+        <r:li><r:Description lr:SpotType="heal_patchmatch" lr:fill_method="firefly"
+            lr:Opacity="0.8" lr:pm_patch="BD49DCE7621F13CA0F983E5CCE5716C7"
+            lr:pm_patch_mask="0F79552DC0A33B31E7DCDFA99A0153C8"
+            lr:pm_remap_info_0="0.028946364,0.313939124,0.000000000,1.000000000"
+            lr:pm_remap_info_1="0.008789197,0.115907528,0.000000000,1.000000000"
+            lr:pm_remap_info_2="0.004791333,0.053604946,0.000000000,1.000000000"
+            lr:pm_mask_remap_info="0.000000000,1.000000000,0.000000000,1.000000000"
+            lr:pm_gamma_type="1" lr:pm_black_level="0" lr:pm_source_type="full"
+            lr:pm_whole_image_top="0" lr:pm_whole_image_left="0"
+            lr:pm_whole_image_bottom="3600" lr:pm_whole_image_right="5184"
+            lr:pm_target_top="43" lr:pm_target_left="40"
+            lr:pm_target_bottom="1684" lr:pm_target_right="1360">
+            <lr:pm_patch_variations><r:Seq><r:li>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</r:li>
+            </r:Seq></lr:pm_patch_variations>
+        </r:Description></r:li>"#;
+
     #[test]
-    fn clone_import_ignores_duplicate_legacy_and_generated_retouches() {
+    fn generated_patch_preserves_selected_digest_remap_and_mixed_operation_order() {
+        let parsed = parse(&format!(
+            r#"<lr:RetouchAreas><r:Seq>
+                {MODERN_HEAL_BRUSH}
+                {GENERATED}
+                <r:li lr:SpotType="heal_patchmatch"/>
+                {MODERN_CLONE}
+                {MODERN_HEAL_BRUSH}
+            </r:Seq></lr:RetouchAreas>"#,
+        ))
+        .unwrap();
+        assert_eq!(parsed.skipped_other, 1);
+        assert_eq!(parsed.spots.len(), 4);
+        assert!(matches!(parsed.spots[0], RetouchOperation::Heal(_)));
+        assert_eq!(
+            parsed.spots[1],
+            RetouchOperation::Generated(GeneratedPatch {
+                patch_digest: "BD49DCE7621F13CA0F983E5CCE5716C7".to_owned(),
+                mask_digest: "0F79552DC0A33B31E7DCDFA99A0153C8".to_owned(),
+                target: [40, 43, 1360, 1684],
+                remap: [
+                    [0.028946364, 0.313939124],
+                    [0.008789197, 0.115907528],
+                    [0.004791333, 0.053604946],
+                ],
+                gamma: PatchGamma::Srgb,
+                opacity: 0.8,
+            })
+        );
+        assert!(matches!(parsed.spots[2], RetouchOperation::Clone(_)));
+        assert!(matches!(parsed.spots[3], RetouchOperation::Heal(_)));
+    }
+
+    #[test]
+    fn generated_patch_accepts_text_properties_and_linear_gamma() {
+        let item = GENERATED.replace("lr:pm_gamma_type=\"1\"", "").replace(
+            "<lr:pm_patch_variations>",
+            "<lr:pm_gamma_type>0</lr:pm_gamma_type><lr:pm_patch_variations>",
+        );
+        let parsed = parse(&format!(
+            "<lr:RetouchAreas><r:Seq>{item}</r:Seq></lr:RetouchAreas>"
+        ))
+        .unwrap();
+        let RetouchOperation::Generated(patch) = &parsed.spots[0] else {
+            panic!("Expected generated patch")
+        };
+        assert_eq!(patch.gamma, PatchGamma::Linear);
+    }
+
+    #[test]
+    fn generated_patch_rejects_missing_or_unsupported_metadata() {
+        for item in [
+            GENERATED.replace("lr:pm_patch_mask=\"0F79552DC0A33B31E7DCDFA99A0153C8\"", ""),
+            GENERATED.replace("BD49DCE7621F13CA0F983E5CCE5716C7", "missing"),
+            GENERATED.replace("lr:pm_gamma_type=\"1\"", "lr:pm_gamma_type=\"2\""),
+            GENERATED.replace("lr:pm_black_level=\"0\"", "lr:pm_black_level=\"0.1\""),
+            GENERATED.replace(
+                "lr:pm_source_type=\"full\"",
+                "lr:pm_source_type=\"preview\"",
+            ),
+            GENERATED.replace("lr:pm_target_right=\"1360\"", "lr:pm_target_right=\"6000\""),
+            GENERATED.replace("lr:pm_target_right=\"1360\"", "lr:pm_target_right=\"20\""),
+            GENERATED.replace("0.313939124,0.000000000", "0.313939124,0.300000000"),
+            GENERATED.replace("0.028946364,0.313939124", "0.5,0.3"),
+            GENERATED.replace(
+                "0.000000000,1.000000000,0.000000000,1.000000000",
+                "0.100000000,1.000000000,0.000000000,1.000000000",
+            ),
+        ] {
+            assert!(
+                parse(&format!(
+                    "<lr:RetouchAreas><r:Seq>{item}</r:Seq></lr:RetouchAreas>"
+                ))
+                .is_err(),
+                "Unexpectedly accepted {item}"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_import_ignores_duplicate_legacy_and_non_firefly_removals() {
         let parsed = parse(&format!(
             r#"<lr:RetouchAreas><r:Seq>
                 {MODERN_CLONE}
@@ -458,8 +682,7 @@ mod tests {
         assert_eq!(parsed.skipped_other, 1);
         assert_eq!(
             parsed.spots,
-            vec![RetouchSpot {
-                mode: RetouchMode::Clone,
+            vec![RetouchOperation::Clone(RetouchSpot {
                 source: [0.75, 0.6],
                 mask: RetouchMask::Ellipse {
                     destination: [0.2, 0.4],
@@ -467,12 +690,12 @@ mod tests {
                 },
                 feather: 0.1,
                 opacity: 0.9,
-            }]
+            })]
         );
     }
 
     #[test]
-    fn preserves_cross_type_order_and_skips_generated_operations() {
+    fn preserves_cross_type_order_and_skips_non_firefly_removals() {
         let heal_ellipse = MODERN_CLONE
             .replace("lr:SpotType=\"clone\"", "lr:SpotType=\"heal\"")
             .replace("lr:Alpha=\"0\"", "lr:Alpha=\"0\" lr:PerimeterValue=\"1\"");
@@ -494,7 +717,7 @@ mod tests {
             parsed
                 .spots
                 .iter()
-                .map(|spot| spot.mode)
+                .map(|spot| donor(spot).1)
                 .collect::<Vec<_>>(),
             vec![
                 RetouchMode::Heal,
@@ -505,8 +728,7 @@ mod tests {
         );
         assert_eq!(
             parsed.spots[0],
-            RetouchSpot {
-                mode: RetouchMode::Heal,
+            RetouchOperation::Heal(RetouchSpot {
                 source: [0.75, 0.6],
                 mask: RetouchMask::Brush {
                     dabs: vec![[0.457493, 0.364092], [0.456942, 0.364983]],
@@ -514,11 +736,20 @@ mod tests {
                 },
                 feather: 0.766091,
                 opacity: 1.0,
-            }
+            })
         );
-        assert_eq!(parsed.spots[3].mask, parsed.spots[0].mask);
-        assert!(matches!(&parsed.spots[1].mask, RetouchMask::Ellipse { .. }));
-        assert!(matches!(&parsed.spots[2].mask, RetouchMask::Ellipse { .. }));
+        assert_eq!(
+            donor(&parsed.spots[3]).0.mask,
+            donor(&parsed.spots[0]).0.mask
+        );
+        assert!(matches!(
+            &donor(&parsed.spots[1]).0.mask,
+            RetouchMask::Ellipse { .. }
+        ));
+        assert!(matches!(
+            &donor(&parsed.spots[2]).0.mask,
+            RetouchMask::Ellipse { .. }
+        ));
     }
 
     #[test]
@@ -557,16 +788,16 @@ mod tests {
         assert_eq!(parsed.skipped_other, 1);
         assert_eq!(parsed.spots.len(), 2);
         assert_eq!(
-            parsed.spots[0].mask,
+            donor(&parsed.spots[0]).0.mask,
             RetouchMask::Ellipse {
                 destination: [0.2, 0.4],
                 radius: [0.05; 2]
             }
         );
-        assert_eq!(parsed.spots[0].feather, 0.0);
-        assert_eq!(parsed.spots[0].opacity, 1.0);
-        assert_eq!(parsed.spots[1].feather, 0.2);
-        assert_eq!(parsed.spots[1].opacity, 0.5);
+        assert_eq!(donor(&parsed.spots[0]).0.feather, 0.0);
+        assert_eq!(donor(&parsed.spots[0]).0.opacity, 1.0);
+        assert_eq!(donor(&parsed.spots[1]).0.feather, 0.2);
+        assert_eq!(donor(&parsed.spots[1]).0.opacity, 0.5);
         assert!(
             parse(&format!(
                 "<lr:RetouchAreas><r:Seq>{}</r:Seq></lr:RetouchAreas>",
@@ -586,14 +817,13 @@ mod tests {
             parsed
                 .spots
                 .iter()
-                .map(|spot| spot.mode)
+                .map(|spot| donor(spot).1)
                 .collect::<Vec<_>>(),
             vec![RetouchMode::Heal, RetouchMode::Clone, RetouchMode::Heal]
         );
         assert_eq!(
             parsed.spots[0],
-            RetouchSpot {
-                mode: RetouchMode::Heal,
+            RetouchOperation::Heal(RetouchSpot {
                 source: [0.75, 0.6],
                 mask: RetouchMask::Ellipse {
                     destination: [0.2, 0.4],
@@ -601,7 +831,7 @@ mod tests {
                 },
                 opacity: 0.8,
                 feather: 0.4,
-            }
+            })
         );
     }
 

@@ -1,4 +1,4 @@
-//! Self-contained geometry, retouch operations, color transform and editable RGB curves.
+//! Geometry, retouch operations, color transform and editable RGB curves.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,9 +32,8 @@ pub enum CurveSet {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RetouchMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetouchMode {
     Clone,
     Heal,
 }
@@ -59,7 +58,6 @@ pub enum RetouchMask {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetouchSpot {
-    pub mode: RetouchMode,
     /// Normalized source position corresponding to the ellipse center or first brush dab.
     pub source: [f64; 2],
     pub mask: RetouchMask,
@@ -67,6 +65,74 @@ pub struct RetouchSpot {
     pub feather: f64,
     /// Maximum opacity of the retouched pixels.
     pub opacity: f64,
+}
+
+/// Encoding of the stored generated patch's normalized RGB values.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchGamma {
+    Linear,
+    Srgb,
+}
+
+/// References to the existing DNG BigTable image and alpha mask.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedPatch {
+    pub patch_digest: String,
+    pub mask_digest: String,
+    /// Left, top, right, bottom in uncropped scanner pixel coordinates.
+    /// Right and bottom are exclusive.
+    pub target: [u32; 4],
+    /// Linear scanner RGB range [minimum, maximum] for each decoded channel.
+    pub remap: [[f64; 2]; 3],
+    pub gamma: PatchGamma,
+    pub opacity: f64,
+}
+
+impl GeneratedPatch {
+    pub fn validate(&self) -> Result<()> {
+        for digest in [&self.patch_digest, &self.mask_digest] {
+            ensure!(
+                digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "Generated patch digests must contain 32 hexadecimal characters"
+            );
+        }
+        let [left, top, right, bottom] = self.target;
+        ensure!(
+            left < right && top < bottom,
+            "Invalid generated patch target bounds"
+        );
+        for [low, high] in self.remap {
+            ensure!(
+                low.is_finite() && high.is_finite() && low <= high,
+                "Invalid generated patch channel range"
+            );
+        }
+        ensure!(
+            (0.0..=1.0).contains(&self.opacity),
+            "Generated patch opacity must be finite and between 0 and 1"
+        );
+        Ok(())
+    }
+}
+
+/// Operations share one list because overlapping edits depend on their order.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RetouchOperation {
+    Clone(RetouchSpot),
+    Heal(RetouchSpot),
+    Generated(GeneratedPatch),
+}
+
+impl RetouchOperation {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Clone(spot) | Self::Heal(spot) => spot.validate(),
+            Self::Generated(patch) => patch.validate(),
+        }
+    }
 }
 
 fn normalized_coordinate(position: [f64; 2]) -> bool {
@@ -136,7 +202,7 @@ pub struct Settings {
     pub crop: [f64; 4],
     pub color_transform: ColorTransform,
     pub curves: CurveSet,
-    pub retouches: Vec<RetouchSpot>,
+    pub retouches: Vec<RetouchOperation>,
 }
 
 impl Settings {
@@ -182,9 +248,10 @@ impl Settings {
                 PreparedBezier::new(gray).context("Invalid gray curve")?;
             }
         }
-        for (index, spot) in self.retouches.iter().enumerate() {
-            spot.validate()
-                .with_context(|| format!("Invalid retouch spot {}", index + 1))?;
+        for (index, operation) in self.retouches.iter().enumerate() {
+            operation
+                .validate()
+                .with_context(|| format!("Invalid retouch operation {}", index + 1))?;
         }
         Ok(())
     }
@@ -246,7 +313,6 @@ mod tests {
 
     fn clone_spot() -> RetouchSpot {
         RetouchSpot {
-            mode: RetouchMode::Clone,
             source: [0.12345678901234567, 1.0],
             mask: RetouchMask::Ellipse {
                 destination: [0.0, 0.75],
@@ -259,7 +325,6 @@ mod tests {
 
     fn brush_heal() -> RetouchSpot {
         RetouchSpot {
-            mode: RetouchMode::Heal,
             source: [0.2, 0.3],
             mask: RetouchMask::Brush {
                 dabs: vec![[0.4, 0.5], [0.41, 0.51]],
@@ -267,6 +332,21 @@ mod tests {
             },
             feather: 0.3,
             opacity: 0.8,
+        }
+    }
+
+    fn generated_patch() -> GeneratedPatch {
+        GeneratedPatch {
+            patch_digest: "BD49DCE7621F13CA0F983E5CCE5716C7".to_owned(),
+            mask_digest: "0F79552DC0A33B31E7DCDFA99A0153C8".to_owned(),
+            target: [40, 43, 1360, 1684],
+            remap: [
+                [0.028946364, 0.313939124],
+                [0.008789197, 0.115907528],
+                [0.004791333, 0.053604946],
+            ],
+            gamma: PatchGamma::Srgb,
+            opacity: 1.0,
         }
     }
 
@@ -295,9 +375,14 @@ mod tests {
     }
 
     #[test]
-    fn ordered_clone_and_heal_spots_round_trip_with_compact_coordinates() {
+    fn ordered_retouches_round_trip_with_compact_coordinates() {
         let mut settings = identity_settings();
-        settings.retouches = vec![brush_heal(), clone_spot(), brush_heal()];
+        settings.retouches = vec![
+            RetouchOperation::Heal(brush_heal()),
+            RetouchOperation::Generated(generated_patch()),
+            RetouchOperation::Clone(clone_spot()),
+            RetouchOperation::Heal(brush_heal()),
+        ];
         let json = settings.to_json().unwrap();
         assert!(json.contains("\"destination\": [0.0, 0.75]"));
         assert!(json.contains("\"radius\": [0.020158, 0.030375]"));
@@ -305,9 +390,14 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["retouches"][0]["mode"], "heal");
         assert_eq!(value["retouches"][0]["mask"]["shape"], "brush");
-        assert_eq!(value["retouches"][1]["mode"], "clone");
-        assert_eq!(value["retouches"][1]["mask"]["shape"], "ellipse");
-        assert_eq!(value["retouches"][2]["mode"], "heal");
+        assert_eq!(value["retouches"][1]["mode"], "generated");
+        assert_eq!(
+            value["retouches"][1]["target"],
+            serde_json::json!([40, 43, 1360, 1684])
+        );
+        assert_eq!(value["retouches"][2]["mode"], "clone");
+        assert_eq!(value["retouches"][2]["mask"]["shape"], "ellipse");
+        assert_eq!(value["retouches"][3]["mode"], "heal");
         assert_eq!(Settings::from_json(&json).unwrap(), settings);
     }
 
@@ -372,7 +462,7 @@ mod tests {
             },
         ] {
             let mut settings = identity_settings();
-            settings.retouches = vec![spot.clone()];
+            settings.retouches = vec![RetouchOperation::Clone(spot.clone())];
             assert!(spot.validate().is_err());
             assert!(settings.validate().is_err());
             assert!(settings.to_json().is_err());
@@ -382,7 +472,9 @@ mod tests {
     #[test]
     fn retouches_require_every_field_and_reject_unknown_fields() {
         let mut settings = identity_settings();
-        settings.retouches.push(clone_spot());
+        settings
+            .retouches
+            .push(RetouchOperation::Clone(clone_spot()));
         let value = serde_json::to_value(settings).unwrap();
         for field in ["mode", "source", "mask", "feather", "opacity"] {
             let mut incomplete = value.clone();
@@ -406,6 +498,56 @@ mod tests {
         let mut unknown = value.clone();
         unknown["retouches"][0]["mask"]["transform"] = serde_json::json!("unsupported");
         assert!(Settings::from_json(&unknown.to_string()).is_err());
+    }
+
+    #[test]
+    fn generated_patch_requires_valid_references_and_parameters() {
+        let valid = generated_patch();
+        valid.validate().unwrap();
+        for invalid in [
+            GeneratedPatch {
+                patch_digest: "invalid".to_owned(),
+                ..valid.clone()
+            },
+            GeneratedPatch {
+                mask_digest: "G".repeat(32),
+                ..valid.clone()
+            },
+            GeneratedPatch {
+                target: [0, 0, 0, 3],
+                ..valid.clone()
+            },
+            GeneratedPatch {
+                remap: [[1.0, 0.0]; 3],
+                ..valid.clone()
+            },
+            GeneratedPatch {
+                remap: [[0.0, f64::NAN]; 3],
+                ..valid.clone()
+            },
+            GeneratedPatch {
+                opacity: 1.1,
+                ..valid.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+        let value = serde_json::to_value(RetouchOperation::Generated(valid)).unwrap();
+        for field in [
+            "patch_digest",
+            "mask_digest",
+            "target",
+            "remap",
+            "gamma",
+            "opacity",
+        ] {
+            let mut incomplete = value.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<RetouchOperation>(incomplete).is_err());
+        }
+        let mut unknown = value;
+        unknown["source"] = serde_json::json!([0.0, 0.0]);
+        assert!(serde_json::from_value::<RetouchOperation>(unknown).is_err());
     }
 
     #[test]

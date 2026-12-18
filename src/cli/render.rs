@@ -22,7 +22,7 @@ pub(super) fn run(args: RenderArgs) -> Result<()> {
     let destination = check_output(&[&args.dng], &output_path, args.options.force)?;
     let settings = read_settings(&args.dng)?;
     let scan = load_dng(&args.dng).context("Cannot load the negative scan")?;
-    let image = render(&scan, &settings)?;
+    let image = render(&scan, &settings, Some(&args.dng))?;
     let staged = stage_jpeg(&destination, &image, args.options.quality)?;
     publish_jpeg(staged, &destination, args.options.force)?;
     println!(

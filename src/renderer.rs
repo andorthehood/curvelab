@@ -1,5 +1,7 @@
 //! Render native-resolution scan pixels with saved retouch operations, geometry and curves.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, ensure};
 use image::{Rgb32FImage, RgbImage};
 use rayon::prelude::*;
@@ -69,12 +71,17 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
 }
 
 /// Apply retouch operations in saved order, then geometry and color or monochrome curves.
-pub fn render(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
+/// A scan with generated retouch operations requires its source DNG to read the embedded patches.
+pub fn render(
+    scan: &Rgb32FImage,
+    settings: &Settings,
+    source_dng: Option<&Path>,
+) -> Result<RgbImage> {
     let cropped = if settings.retouches.is_empty() {
         apply_geometry(scan, settings.rotation, settings.crop)?
     } else {
         let mut retouched = scan.clone();
-        apply_retouches(&mut retouched, &settings.retouches)?;
+        apply_retouches(&mut retouched, &settings.retouches, source_dng)?;
         apply_geometry(&retouched, settings.rotation, settings.crop)?
     };
     render_curves(&cropped, settings)
@@ -84,7 +91,7 @@ pub fn render(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
 mod tests {
     use super::*;
     use crate::color::ColorTransform;
-    use crate::settings::{RetouchMask, RetouchMode, RetouchSpot};
+    use crate::settings::{RetouchMask, RetouchOperation, RetouchSpot};
     use image::Rgb;
 
     #[test]
@@ -104,7 +111,7 @@ mod tests {
                 blue: points,
             },
         );
-        let rendered = render(&scan, &settings).unwrap();
+        let rendered = render(&scan, &settings, None).unwrap();
         assert_eq!(rendered.dimensions(), (2, 6));
         for (x, y, actual) in rendered.enumerate_pixels() {
             let source = scan.get_pixel(5 - y, x + 1);
@@ -132,12 +139,12 @@ mod tests {
                 gray: vec![[0.0, 1.0], [1.0, 0.0]],
             },
         );
-        let output = render(&scan, &settings).unwrap();
+        let output = render(&scan, &settings, None).unwrap();
         assert!(is_monochrome(output.as_raw()));
         assert_eq!(output.get_pixel(0, 0).0, [255; 3]);
         assert_eq!(output.get_pixel(255, 0).0, [0; 3]);
         let color = Rgb32FImage::from_pixel(1, 1, Rgb([0.1, 0.2, 0.3]));
-        assert!(render(&color, &settings).is_err());
+        assert!(render(&color, &settings, None).is_err());
     }
 
     #[test]
@@ -151,20 +158,21 @@ mod tests {
                 gray: vec![[0.0, 0.0], [1.0, 1.0]],
             },
         );
-        let full = render(&scan, &settings).unwrap();
+        let full = render(&scan, &settings, None).unwrap();
         settings.crop = [0.0, 0.0, 1.0, 0.5];
-        let before = render(&scan, &settings).unwrap();
-        settings.retouches.push(RetouchSpot {
-            mode: RetouchMode::Clone,
-            source: [1.5 / 6.0, 1.5 / 4.0],
-            mask: RetouchMask::Ellipse {
-                destination: [4.5 / 6.0, 1.5 / 4.0],
-                radius: [0.4 / 6.0; 2],
-            },
-            feather: 0.0,
-            opacity: 1.0,
-        });
-        let after = render(&scan, &settings).unwrap();
+        let before = render(&scan, &settings, None).unwrap();
+        settings
+            .retouches
+            .push(RetouchOperation::Clone(RetouchSpot {
+                source: [1.5 / 6.0, 1.5 / 4.0],
+                mask: RetouchMask::Ellipse {
+                    destination: [4.5 / 6.0, 1.5 / 4.0],
+                    radius: [0.4 / 6.0; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            }));
+        let after = render(&scan, &settings, None).unwrap();
         // Rotation maps the raw donor (1, 1) to (1, 4), outside the crop.
         // Destination (4, 1) maps to (1, 1), inside it.
         assert_eq!(after.get_pixel(1, 1), full.get_pixel(1, 4));
@@ -193,9 +201,8 @@ mod tests {
                 gray: vec![[0.0, 0.0], [1.0, 1.0]],
             },
         );
-        let before = render(&scan, &settings).unwrap();
-        settings.retouches.push(RetouchSpot {
-            mode: RetouchMode::Heal,
+        let before = render(&scan, &settings, None).unwrap();
+        settings.retouches.push(RetouchOperation::Heal(RetouchSpot {
             source: [4.5 / 16.0, 3.5 / 8.0],
             mask: RetouchMask::Ellipse {
                 destination: [12.5 / 16.0, 3.5 / 8.0],
@@ -203,13 +210,12 @@ mod tests {
             },
             feather: 0.0,
             opacity: 1.0,
-        });
-        let heal_without_clone = render(&scan, &settings).unwrap();
+        }));
+        let heal_without_clone = render(&scan, &settings, None).unwrap();
         assert_eq!(heal_without_clone, before);
         settings.retouches.insert(
             0,
-            RetouchSpot {
-                mode: RetouchMode::Clone,
+            RetouchOperation::Clone(RetouchSpot {
                 source: [1.5 / 16.0, 3.5 / 8.0],
                 mask: RetouchMask::Ellipse {
                     destination: [4.5 / 16.0, 3.5 / 8.0],
@@ -217,13 +223,55 @@ mod tests {
                 },
                 feather: 0.0,
                 opacity: 1.0,
-            },
+            }),
         );
-        let after = render(&scan, &settings).unwrap();
+        let after = render(&scan, &settings, None).unwrap();
         // Both donors and the clone destination are outside the final crop;
         // the healed destination carries texture from the earlier clone.
         assert!(after.get_pixel(4, 3)[0] > before.get_pixel(4, 3)[0]);
         assert_eq!(after.get_pixel(6, 3), before.get_pixel(6, 3));
         assert!(is_monochrome(after.as_raw()));
+    }
+
+    #[test]
+    fn generated_patch_applies_between_clones_before_crop() {
+        let (source_dng, generated) = crate::generated_patch::fixture();
+        let scan = Rgb32FImage::from_fn(4, 1, |x, _| Rgb([x as f32 / 4.0; 3]));
+        let mut settings = Settings::new(
+            0.0,
+            [0.0, 0.0, 0.5, 1.0],
+            ColorTransform::prophoto(),
+            CurveSet::Monochrome {
+                gray: vec![[0.0, 0.0], [1.0, 1.0]],
+            },
+        );
+        let before = render(&scan, &settings, None).unwrap();
+        let clone = |source_x: f64, destination_x: f64| {
+            RetouchOperation::Clone(RetouchSpot {
+                source: [(source_x + 0.5) / 4.0, 0.5],
+                mask: RetouchMask::Ellipse {
+                    destination: [(destination_x + 0.5) / 4.0, 0.5],
+                    radius: [0.4 / 4.0; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            })
+        };
+        settings.retouches = vec![
+            clone(0.0, 2.0),
+            RetouchOperation::Generated(generated),
+            clone(2.0, 1.0),
+        ];
+        // The generated patch overwrites the first clone and is the donor of
+        // the second. Its own destination lies outside the final crop.
+        let error = render(&scan, &settings, None).unwrap_err();
+        assert!(error.to_string().contains("source DNG"));
+        let after = render(&scan, &settings, Some(source_dng.path())).unwrap();
+        assert_eq!(after.get_pixel(1, 0).0, [255; 3]);
+        assert_eq!(after.get_pixel(0, 0), before.get_pixel(0, 0));
+
+        settings.retouches.swap(0, 1);
+        let reordered = render(&scan, &settings, Some(source_dng.path())).unwrap();
+        assert_eq!(reordered.get_pixel(1, 0).0, [0; 3]);
     }
 }

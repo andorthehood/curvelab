@@ -277,10 +277,37 @@ pub fn load_dng(path: &Path) -> Result<Rgb32FImage> {
     decode_source(&source)
 }
 
-fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
+fn raw_directory(source: &RawSource) -> Result<IFD> {
     let root = IFD::new_root_with_correction(&mut source.reader(), 0, 0, 0, 0, &[SUB_IFDS])
         .context("Cannot read scanner TIFF directories")?;
-    let mut raw = largest_raw(&root)?;
+    largest_raw(&root)
+}
+
+fn active_area(raw: &IFD, width: u32, height: u32) -> Result<[u32; 4]> {
+    let area = integers(raw, ACTIVE_AREA)?.unwrap_or_else(|| vec![0, 0, height, width]);
+    ensure!(
+        area.len() == 4
+            && area[0] < area[2]
+            && area[2] <= height
+            && area[1] < area[3]
+            && area[3] <= width,
+        "Invalid DNG active area"
+    );
+    Ok(area.try_into().unwrap())
+}
+
+/// Dimensions of the uncropped decoded scanner canvas, without decoding samples.
+pub(crate) fn scanner_dimensions(path: &Path) -> Result<[u32; 2]> {
+    let source = RawSource::new(path)?;
+    let raw = raw_directory(&source)?;
+    let width = integer(&raw, WIDTH).context("Missing scanner width")?;
+    let height = integer(&raw, HEIGHT).context("Missing scanner height")?;
+    let [top, left, bottom, right] = active_area(&raw, width, height)?;
+    Ok([right - left, bottom - top])
+}
+
+fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
+    let mut raw = raw_directory(source)?;
     ensure!(
         integer(&raw, PHOTOMETRIC) != Some(CFA),
         "Camera mosaic DNGs require demosaicing; expected monochrome or RGB scanner data"
@@ -316,16 +343,7 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
     let channels = channels(&raw, count)?;
     let (black, white) = sample_levels(&raw, count, bits)?;
     let table = numbers(&raw, LINEARIZATION)?.filter(|values| !values.is_empty());
-    let area = integers(&raw, ACTIVE_AREA)?.unwrap_or_else(|| vec![0, 0, height, width]);
-    ensure!(
-        area.len() == 4
-            && area[0] < area[2]
-            && area[2] <= height
-            && area[1] < area[3]
-            && area[3] <= width,
-        "Invalid DNG active area"
-    );
-    let [top, left, bottom, right] = <[u32; 4]>::try_from(area).unwrap();
+    let [top, left, bottom, right] = active_area(&raw, width, height)?;
     let data = decode_samples(&mut raw, source, count, pixels)?;
     let out_width = right - left;
     let out_height = bottom - top;
