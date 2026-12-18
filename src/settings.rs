@@ -1,4 +1,4 @@
-//! Self-contained rotation, crop, color transform and editable RGB curves.
+//! Self-contained geometry, clone spots, color transform and editable RGB curves.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,50 @@ pub enum CurveSet {
     },
 }
 
+/// An elliptical clone spot in the uncropped, stored scanner pixel space.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneSpot {
+    /// Normalized source center, measured across the decoded scanner image.
+    pub source: [f64; 2],
+    /// Normalized destination center, measured across the decoded scanner image.
+    pub destination: [f64; 2],
+    /// Horizontal and vertical radii as fractions of the image's longest edge.
+    pub radius: [f64; 2],
+    /// Fraction of each radius occupied by the feathered edge.
+    pub feather: f64,
+    /// Maximum opacity of the cloned pixels.
+    pub opacity: f64,
+}
+
+impl CloneSpot {
+    pub fn validate(&self) -> Result<()> {
+        for (name, center) in [("source", self.source), ("destination", self.destination)] {
+            ensure!(
+                center
+                    .iter()
+                    .all(|coordinate| (0.0..=1.0).contains(coordinate)),
+                "Clone {name} coordinates must be finite and between 0 and 1"
+            );
+        }
+        ensure!(
+            self.radius
+                .iter()
+                .all(|radius| *radius > 0.0 && *radius <= 1.0),
+            "Clone radii must be finite, positive and at most 1"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.feather),
+            "Clone feather must be finite and between 0 and 1"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.opacity),
+            "Clone opacity must be finite and between 0 and 1"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -42,6 +86,7 @@ pub struct Settings {
     pub crop: [f64; 4],
     pub color_transform: ColorTransform,
     pub curves: CurveSet,
+    pub clones: Vec<CloneSpot>,
 }
 
 impl Settings {
@@ -59,6 +104,7 @@ impl Settings {
             crop,
             color_transform,
             curves,
+            clones: Vec::new(),
         }
     }
 
@@ -85,6 +131,10 @@ impl Settings {
                 self.color_transform.validate_neutral_axis()?;
                 PreparedBezier::new(gray).context("Invalid gray curve")?;
             }
+        }
+        for (index, spot) in self.clones.iter().enumerate() {
+            spot.validate()
+                .with_context(|| format!("Invalid clone spot {}", index + 1))?;
         }
         Ok(())
     }
@@ -144,6 +194,16 @@ mod tests {
         )
     }
 
+    fn clone_spot() -> CloneSpot {
+        CloneSpot {
+            source: [0.12345678901234567, 1.0],
+            destination: [0.0, 0.75],
+            radius: [0.020158, 0.030375],
+            feather: 0.25,
+            opacity: 1.0,
+        }
+    }
+
     #[test]
     fn round_trip_preserves_full_precision_coordinates() {
         let mut settings = identity_settings();
@@ -164,7 +224,74 @@ mod tests {
         assert_eq!(value["curve_interpolation"], "pchip_bezier");
         assert_eq!(value["display_color_space"], "srgb");
         assert_eq!(value["curves"]["mode"], "rgb");
+        assert_eq!(value["clones"], serde_json::json!([]));
         assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn clone_spots_round_trip_with_compact_coordinates() {
+        let mut settings = identity_settings();
+        settings.clones.push(clone_spot());
+        let json = settings.to_json().unwrap();
+        assert!(json.contains("\"destination\": [0.0, 0.75]"));
+        assert!(json.contains("\"radius\": [0.020158, 0.030375]"));
+        assert_eq!(Settings::from_json(&json).unwrap(), settings);
+    }
+
+    #[test]
+    fn rejects_invalid_clone_spot_values() {
+        let valid = clone_spot();
+        valid.validate().unwrap();
+        for spot in [
+            CloneSpot {
+                source: [-0.01, 0.5],
+                ..valid.clone()
+            },
+            CloneSpot {
+                destination: [0.5, 1.01],
+                ..valid.clone()
+            },
+            CloneSpot {
+                radius: [0.0, 0.1],
+                ..valid.clone()
+            },
+            CloneSpot {
+                radius: [0.1, 1.01],
+                ..valid.clone()
+            },
+            CloneSpot {
+                feather: f64::NAN,
+                ..valid.clone()
+            },
+            CloneSpot {
+                opacity: f64::INFINITY,
+                ..valid.clone()
+            },
+        ] {
+            let mut settings = identity_settings();
+            settings.clones = vec![spot.clone()];
+            assert!(spot.validate().is_err());
+            assert!(settings.validate().is_err());
+            assert!(settings.to_json().is_err());
+        }
+    }
+
+    #[test]
+    fn clone_spots_require_every_field_and_reject_unknown_fields() {
+        let mut settings = identity_settings();
+        settings.clones.push(clone_spot());
+        let value = serde_json::to_value(settings).unwrap();
+        for field in ["source", "destination", "radius", "feather", "opacity"] {
+            let mut incomplete = value.clone();
+            incomplete["clones"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(Settings::from_json(&incomplete.to_string()).is_err());
+        }
+        let mut unknown = value.clone();
+        unknown["clones"][0]["transform"] = serde_json::json!("unsupported");
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
     }
 
     #[test]
@@ -179,6 +306,7 @@ mod tests {
             "display_color_space",
             "color_transform",
             "curves",
+            "clones",
         ] {
             let mut incomplete = settings.clone();
             incomplete.as_object_mut().unwrap().remove(field);

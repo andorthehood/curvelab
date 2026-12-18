@@ -6,6 +6,7 @@ use rayon::prelude::*;
 
 use crate::{
     bezier::PreparedBezier,
+    clones::apply_clones,
     color::is_monochrome,
     geometry::apply_geometry,
     settings::{CurveInterpolation, CurveSet, DisplayColorSpace, Settings},
@@ -67,9 +68,15 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
         .context("Invalid rendered image dimensions")
 }
 
-/// Apply saved rotation and crop, then render the saved color or monochrome curves.
+/// Apply clone spots to the original scan, then geometry and color or monochrome curves.
 pub fn render(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
-    let cropped = apply_geometry(scan, settings.rotation, settings.crop)?;
+    let cropped = if settings.clones.is_empty() {
+        apply_geometry(scan, settings.rotation, settings.crop)?
+    } else {
+        let mut retouched = scan.clone();
+        apply_clones(&mut retouched, &settings.clones)?;
+        apply_geometry(&retouched, settings.rotation, settings.crop)?
+    };
     render_curves(&cropped, settings)
 }
 
@@ -77,6 +84,7 @@ pub fn render(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
 mod tests {
     use super::*;
     use crate::color::ColorTransform;
+    use crate::settings::CloneSpot;
     use image::Rgb;
 
     #[test]
@@ -130,5 +138,35 @@ mod tests {
         assert_eq!(output.get_pixel(255, 0).0, [0; 3]);
         let color = Rgb32FImage::from_pixel(1, 1, Rgb([0.1, 0.2, 0.3]));
         assert!(render(&color, &settings).is_err());
+    }
+
+    #[test]
+    fn clones_use_uncropped_canvas_before_rotation_and_keep_monochrome_neutral() {
+        let scan = Rgb32FImage::from_fn(6, 4, |x, _| Rgb([x as f32 / 8.0; 3]));
+        let mut settings = Settings::new(
+            90.0,
+            [0.0, 0.0, 1.0, 1.0],
+            ColorTransform::prophoto(),
+            CurveSet::Monochrome {
+                gray: vec![[0.0, 0.0], [1.0, 1.0]],
+            },
+        );
+        let full = render(&scan, &settings).unwrap();
+        settings.crop = [0.0, 0.0, 1.0, 0.5];
+        let before = render(&scan, &settings).unwrap();
+        settings.clones.push(CloneSpot {
+            source: [1.5 / 6.0, 1.5 / 4.0],
+            destination: [4.5 / 6.0, 1.5 / 4.0],
+            radius: [0.4 / 6.0; 2],
+            feather: 0.0,
+            opacity: 1.0,
+        });
+        let after = render(&scan, &settings).unwrap();
+        // Rotation maps the raw donor (1, 1) to (1, 4), outside the crop.
+        // Destination (4, 1) maps to (1, 1), inside it.
+        assert_eq!(after.get_pixel(1, 1), full.get_pixel(1, 4));
+        assert_ne!(after.get_pixel(1, 1), before.get_pixel(1, 1));
+        assert_eq!(after.get_pixel(2, 1), before.get_pixel(2, 1));
+        assert!(is_monochrome(after.as_raw()));
     }
 }

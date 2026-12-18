@@ -26,6 +26,7 @@ The executable is `target/release/curvelab`. You can also install it with `cargo
 
 ```sh
 curvelab fit scan.dng reference.jpg --method optimize
+curvelab migrate-clones scan.dng
 curvelab render scan.dng -o photo.jpg
 curvelab inspect scan.dng
 ```
@@ -33,6 +34,16 @@ curvelab inspect scan.dng
 The fit command updates `scan.dng` with the fitted settings and creates `scan.matched.jpg`. The render command reads the embedded settings directly from the DNG. Change the JPEG path with `--output`. Replacing existing embedded settings or output JPEGs requires `--force`.
 
 `inspect` prints the embedded JSON on standard output. To apply manually edited settings, use `curvelab set scan.dng --force` and provide valid version 1 JSON on standard input. This updates the DNG metadata; render again to create an updated JPEG.
+
+### Lightroom clone migration
+
+After fitting a scan, run `curvelab migrate-clones scan.dng` to import Lightroom clone spots from the DNG's embedded Adobe Camera Raw XMP. It updates only the clone list in the current CurveLab settings and preserves the original Adobe metadata. Repeating an identical migration leaves the settings unchanged, as does migrating a photo with no Lightroom clone spots. Use `--force` to replace a different existing clone list when Lightroom supplies clone spots.
+
+The current version 1 settings require a `clones` array. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates a new, empty clone list, so rerun the clone migration after refitting a photo with Lightroom clone spots.
+
+The migration supports elliptical clone spots in Lightroom's structured retouch metadata and its older spot list. Other retouch operations, such as healing, are reported and skipped. Unsupported clone masks produce an error so that clone data is never silently lost during migration.
+
+The `render` command applies the saved clone spots in order to the decoded linear scanner pixels before rotation, crop, and tone curves. It uses translated source samples with bilinear interpolation, an elliptical mask with a smoothstep feathered edge, and opacity blending. A zero feather produces a hard edge. Source areas may extend beyond the saved crop; corresponding destination pixels remain unchanged when the donor is outside the scanner image.
 
 ### Curve fitting
 
@@ -66,7 +77,7 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-The JSON holds exactly seven fields. Version 1 requires the interpolation method, display color space, geometry, working-space transform and a `curves` object with an explicit mode. The display color space defines the space used for matching the reference and encoding the rendered image.
+Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and a `clones` array. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
@@ -90,7 +101,8 @@ The JSON holds exactly seven fields. Version 1 requires the interpolation method
     "red": [[0, 1], [0.2, 0.45], [1, 0]],
     "green": [[0, 1], [0.2, 0.6], [1, 0]],
     "blue": [[0, 1], [0.2, 0.7], [1, 0]]
-  }
+  },
+  "clones": []
 }
 ```
 
@@ -109,11 +121,25 @@ Monochrome mode uses the neutral gray axis of the same working-space transfer fu
 
 Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
+The clone array is empty for an unretouched fit. Each saved clone spot has this structure:
+
+```json
+{
+  "source": [0.75, 0.37],
+  "destination": [0.30, 0.38],
+  "radius": [0.02, 0.02],
+  "feather": 0.0,
+  "opacity": 1.0
+}
+```
+
+The source and destination centers are normalized `[x, y]` coordinates in the uncropped decoded scanner image, independent of EXIF orientation. Both ellipse radii are fractions of the image's longest edge, matching the geometry measured from Lightroom's clone spots. Feather is the fraction of the radius occupied by the soft edge, and opacity is the maximum blend amount. Both are in the range 0–1.
+
 ## Limitations
 
 - Designed for 9–16-bit unsigned RGB and monochrome scanner DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
-- Global RGB curves approximate color transformations. Local edits or other adjustments in references can leave residual differences.
+- Global RGB curves approximate color transformations. Elliptical cloning is supported separately; healing and other local adjustments in references can leave residual differences.
 
 ## Tests
 
