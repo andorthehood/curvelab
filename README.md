@@ -1,6 +1,6 @@
 # CurveLab
 
-A Rust CLI for recovering editable color and monochrome curves from digitized film negatives stored as linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution. The library exposes the same pipeline for a future image editor.
+A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution. The library exposes the same pipeline for a future image editor.
 
 CurveLab currently accepts linear RGB and monochrome DNGs from scanners or cameras. Camera mosaic DNGs require demosaicing first; built-in demosaicing is a future addition.
 
@@ -53,8 +53,6 @@ cp tests/fixtures/monochrome-negative.dng "$demo_dir/monochrome-negative.dng"
 target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg --no-align --method paired
 ```
 
-The [fixture generator](tests/fixtures/generate.py) records how the images and independent references are made. To regenerate the included files, run `python3 tests/fixtures/generate.py` with NumPy and Pillow installed.
-
 ## CLI
 
 ```sh
@@ -96,6 +94,8 @@ curvelab fit scan.dng reference.jpg --method optimize --force --preserve-edits
 The refit uses the current CurveLab retouches and gradients on the uncropped linear image, then the saved rotation and crop. Geometry can be overridden with the existing fitting options. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
 
 ### Curve fitting
+
+Automatic fitting currently assumes descending tone curves, as used to invert negatives. The renderer accepts editable ascending curves as well.
 
 - `paired` (default) estimates descending curves from corresponding pixels after alignment.
 - `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. No extra correction parameters are stored.

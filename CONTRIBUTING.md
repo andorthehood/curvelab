@@ -51,7 +51,7 @@ cargo test --release --locked
 ```
 
 Use a test-name filter for a focused run, for example `cargo test --release --locked lightroom`.
-Run `cargo test --release --locked --test cli_workflow` for the end-to-end CLI tests. The tests use small synthetic images and DNG fixtures, so you can work on CurveLab without a personal collection of film negatives.
+Run `cargo test --release --locked --test cli_workflow` for the end-to-end CLI tests. The tests use small synthetic images and DNG fixtures, so you can work on CurveLab without a personal collection of DNG files.
 
 For a refactor, preserve the current rendered pixels and settings behavior. For a change to the image processing algorithms,
 compare representative reference JPEGs and renders when possible. Run experiments on copies of your DNGs because `fit`, `set`, and the migration commands update their embedded settings.
