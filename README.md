@@ -26,7 +26,7 @@ The executable is `target/release/curvelab`. You can also install it with `cargo
 
 ```sh
 curvelab fit scan.dng reference.jpg --method optimize
-curvelab migrate-clones scan.dng
+curvelab migrate-lightroom-retouching scan.dng
 curvelab render scan.dng -o photo.jpg
 curvelab inspect scan.dng
 ```
@@ -35,15 +35,15 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 
 `inspect` prints the embedded JSON on standard output. To apply manually edited settings, use `curvelab set scan.dng --force` and provide valid version 1 JSON on standard input. This updates the DNG metadata; render again to create an updated JPEG.
 
-### Lightroom clone migration
+### Lightroom retouching migration
 
-After fitting a scan, run `curvelab migrate-clones scan.dng` to import Lightroom clone spots from the DNG's embedded Adobe Camera Raw XMP. It updates only the clone list in the current CurveLab settings and preserves the original Adobe metadata. Repeating an identical migration leaves the settings unchanged, as does migrating a photo with no Lightroom clone spots. Use `--force` to replace a different existing clone list when Lightroom supplies clone spots.
+After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clone and heal spots from the DNG's embedded Adobe Camera Raw XMP. It updates the corresponding clone and heal lists in the current CurveLab settings and preserves the original Adobe metadata. Repeating an identical migration leaves the settings unchanged. A category without Lightroom spots preserves the corresponding CurveLab list. Use `--force` to replace different existing lists when Lightroom supplies spots for them.
 
-The current version 1 settings require a `clones` array. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates a new, empty clone list, so rerun the clone migration after refitting a photo with Lightroom clone spots.
+The current version 1 settings require `clones` and `heals` arrays. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates empty retouch lists, so rerun the migration after refitting a photo with Lightroom retouching.
 
-The migration supports elliptical clone spots in Lightroom's structured retouch metadata and its older spot list. Other retouch operations, such as healing, are reported and skipped. Unsupported clone masks produce an error so that clone data is never silently lost during migration.
+The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Other operations, including generated removal patches, are reported and skipped. Unsupported classical retouch masks produce an error.
 
-The `render` command applies the saved clone spots in order to the decoded linear scanner pixels before rotation, crop, and tone curves. It uses translated source samples with bilinear interpolation, an elliptical mask with a smoothstep feathered edge, and opacity blending. A zero feather produces a hard edge. Source areas may extend beyond the saved crop; corresponding destination pixels remain unchanged when the donor is outside the scanner image.
+The `render` command applies the clone list and then the heal list as separate stages on the decoded linear scanner pixels, before rotation, crop and tone curves. Each stage preserves the order of its saved spots. Cloning copies translated donor pixels with bilinear interpolation. Healing separately transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both stages blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
 
 ### Curve fitting
 
@@ -77,7 +77,7 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and a `clones` array. The display color space defines the space used for matching the reference and encoding the rendered image.
+Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and separate `clones` and `heals` arrays. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
@@ -102,7 +102,8 @@ Version 1 requires the interpolation method, display color space, geometry, work
     "green": [[0, 1], [0.2, 0.6], [1, 0]],
     "blue": [[0, 1], [0.2, 0.7], [1, 0]]
   },
-  "clones": []
+  "clones": [],
+  "heals": []
 }
 ```
 
@@ -121,25 +122,45 @@ Monochrome mode uses the neutral gray axis of the same working-space transfer fu
 
 Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
-The clone array is empty for an unretouched fit. Each saved clone spot has this structure:
+The clone and heal arrays are empty for an unretouched fit. Both use the same donor and mask geometry. An elliptical spot has this structure:
 
 ```json
 {
   "source": [0.75, 0.37],
-  "destination": [0.30, 0.38],
-  "radius": [0.02, 0.02],
+  "mask": {
+    "shape": "ellipse",
+    "destination": [0.30, 0.38],
+    "radius": [0.02, 0.02]
+  },
   "feather": 0.0,
   "opacity": 1.0
 }
 ```
 
-The source and destination centers are normalized `[x, y]` coordinates in the uncropped decoded scanner image, independent of EXIF orientation. Both ellipse radii are fractions of the image's longest edge, matching the geometry measured from Lightroom's clone spots. Feather is the fraction of the radius occupied by the soft edge, and opacity is the maximum blend amount. Both are in the range 0–1.
+The source and destination centers are normalized `[x, y]` coordinates in the uncropped decoded scanner image, independent of EXIF orientation. Both ellipse radii are fractions of the image's longest edge. Feather is the fraction of the radius occupied by the smooth outer edge, and opacity is the maximum blend amount. Both are in the range 0–1.
+
+A brush mask stores its drawn dabs in order as normalized positions and one radius measured against the longest edge:
+
+```json
+{
+  "source": [0.26, 0.56],
+  "mask": {
+    "shape": "brush",
+    "dabs": [[0.28, 0.58], [0.27, 0.57], [0.27, 0.56]],
+    "radius": 0.002
+  },
+  "feather": 0.33,
+  "opacity": 1.0
+}
+```
+
+The source coordinate corresponds to the ellipse center or the brush's first dab. The brush mask is the union of its feathered dabs. The healing stage uses CurveLab's harmonic approximation of classical healing; matching Adobe's proprietary implementation pixel for pixel is outside the stored metadata.
 
 ## Limitations
 
 - Designed for 9–16-bit unsigned RGB and monochrome scanner DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
-- Global RGB curves approximate color transformations. Elliptical cloning is supported separately; healing and other local adjustments in references can leave residual differences.
+- Global RGB curves approximate color transformations. Classical clones and heals are supported separately. Generated removal patches and other adjustments in references can leave residual differences.
 
 ## Tests
 

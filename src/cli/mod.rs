@@ -1,6 +1,6 @@
 mod fit;
 mod inspect;
-mod migrate_clones;
+mod migrate_lightroom_retouching;
 mod output;
 mod render;
 mod set;
@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use fit::FitArgs;
 use inspect::InspectArgs;
-use migrate_clones::MigrateClonesArgs;
+use migrate_lightroom_retouching::MigrateLightroomRetouchingArgs;
 use render::RenderArgs;
 use set::SetArgs;
 
@@ -33,8 +33,8 @@ enum Command {
     Inspect(InspectArgs),
     /// Write settings from JSON on standard input into a DNG.
     Set(SetArgs),
-    /// Import Lightroom clone spots into the embedded CurveLab settings.
-    MigrateClones(MigrateClonesArgs),
+    /// Import Lightroom clone and heal spots into the embedded CurveLab settings.
+    MigrateLightroomRetouching(MigrateLightroomRetouchingArgs),
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -43,6 +43,6 @@ pub(crate) fn run() -> Result<()> {
         Command::Render(args) => render::run(args),
         Command::Inspect(args) => inspect::run(args),
         Command::Set(args) => set::run(args),
-        Command::MigrateClones(args) => migrate_clones::run(args),
+        Command::MigrateLightroomRetouching(args) => migrate_lightroom_retouching::run(args),
     }
 }

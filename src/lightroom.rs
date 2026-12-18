@@ -1,60 +1,102 @@
-//! Import Lightroom's stored clone spots into CurveLab's embedded settings.
+//! Import Lightroom's stored classical retouch operations into CurveLab's embedded settings.
 
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use roxmltree::Node;
 
-use crate::{embedded::update_settings_from_xmp, settings::CloneSpot};
+use crate::{
+    embedded::update_settings_from_xmp,
+    settings::{RetouchMask, RetouchSpot},
+};
 
 const CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct CloneMigration {
-    pub imported: usize,
-    pub skipped_non_clone: usize,
+pub struct RetouchMigration {
+    pub imported_clones: usize,
+    pub imported_heals: usize,
+    pub skipped_other: usize,
     pub updated: bool,
 }
 
-/// Import clone spots from the DNG's Lightroom XMP into its existing CurveLab
-/// settings. An identical list or a file without clone spots is left intact.
-pub fn migrate_clones(path: &Path, force: bool) -> Result<CloneMigration> {
-    let mut result = CloneMigration::default();
+/// Import classical clone and healing spots from the existing Lightroom XMP.
+/// Within each list the source order is preserved. Empty or identical imports
+/// leave that list intact.
+pub fn migrate_lightroom_retouching(path: &Path, force: bool) -> Result<RetouchMigration> {
+    let mut result = RetouchMigration::default();
     let updated = update_settings_from_xmp(path, |rdf, settings| {
-        let parsed = parse_clones(rdf)?;
-        result.imported = parsed.spots.len();
-        result.skipped_non_clone = parsed.skipped_non_clone;
-        if parsed.spots.is_empty() || parsed.spots == settings.clones {
-            return Ok(false);
-        }
+        let parsed = parse_retouch(rdf)?;
+        result.imported_clones = parsed.clones.len();
+        result.imported_heals = parsed.heals.len();
+        result.skipped_other = parsed.skipped_other;
+        let replace_clones = !parsed.clones.is_empty() && parsed.clones != settings.clones;
+        let replace_heals = !parsed.heals.is_empty() && parsed.heals != settings.heals;
         ensure!(
-            force || settings.clones.is_empty(),
+            force || !replace_clones || settings.clones.is_empty(),
             "CurveLab settings already contain different clone spots; use --force to replace them"
         );
-        settings.clones = parsed.spots;
-        Ok(true)
+        ensure!(
+            force || !replace_heals || settings.heals.is_empty(),
+            "CurveLab settings already contain different healing spots; use --force to replace them"
+        );
+        if replace_clones {
+            settings.clones = parsed.clones;
+        }
+        if replace_heals {
+            settings.heals = parsed.heals;
+        }
+        Ok(replace_clones || replace_heals)
     })?;
     result.updated = updated;
     Ok(result)
 }
 
 #[derive(Default)]
-struct ParsedClones {
-    spots: Vec<CloneSpot>,
-    skipped_non_clone: usize,
+struct ParsedRetouch {
+    clones: Vec<RetouchSpot>,
+    heals: Vec<RetouchSpot>,
+    skipped_other: usize,
 }
 
-fn parse_clones(rdf: Node<'_, '_>) -> Result<ParsedClones> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotType {
+    Clone,
+    Heal,
+}
+
+impl SpotType {
+    fn parse(kind: &str) -> Option<Self> {
+        if kind.eq_ignore_ascii_case("clone") {
+            Some(Self::Clone)
+        } else if kind.eq_ignore_ascii_case("heal") {
+            Some(Self::Heal)
+        } else {
+            None
+        }
+    }
+}
+
+impl ParsedRetouch {
+    fn push(&mut self, spot_type: SpotType, spot: RetouchSpot) {
+        match spot_type {
+            SpotType::Clone => self.clones.push(spot),
+            SpotType::Heal => self.heals.push(spot),
+        }
+    }
+}
+
+fn parse_retouch(rdf: Node<'_, '_>) -> Result<ParsedRetouch> {
     // Modern XMP can also include RetouchInfo as a copy of the elliptical
-    // spots. Use the complete RetouchAreas list when present to preserve order
-    // and avoid importing duplicates.
+    // spots. Use the complete RetouchAreas list when present to preserve
+    // order within each type and avoid importing duplicates.
     if let Some(areas) = document_property(rdf, "RetouchAreas")? {
         parse_retouch_areas(areas)
     } else if let Some(info) = document_property(rdf, "RetouchInfo")? {
         parse_retouch_info(info)
     } else {
-        Ok(ParsedClones::default())
+        Ok(ParsedRetouch::default())
     }
 }
 
@@ -159,14 +201,14 @@ fn property<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Option<&'a
 fn required<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<&'a str> {
     property(node, name)?
         .filter(|value| !value.is_empty())
-        .with_context(|| format!("Missing Lightroom clone {name}"))
+        .with_context(|| format!("Missing Lightroom retouch {name}"))
 }
 
 fn number(value: &str, name: &str) -> Result<f64> {
     let parsed = value
         .parse::<f64>()
-        .with_context(|| format!("Invalid Lightroom clone {name}"))?;
-    ensure!(parsed.is_finite(), "Invalid Lightroom clone {name}");
+        .with_context(|| format!("Invalid Lightroom retouch {name}"))?;
+    ensure!(parsed.is_finite(), "Invalid Lightroom retouch {name}");
     Ok(parsed)
 }
 
@@ -178,7 +220,7 @@ fn require_mask_number(node: Node<'_, '_>, name: &str, expected: f64) -> Result<
     if let Some(value) = property(node, name)? {
         ensure!(
             number(value, name)? == expected,
-            "Unsupported Lightroom clone mask {name}"
+            "Unsupported Lightroom retouch mask {name}"
         );
     }
     Ok(())
@@ -189,93 +231,148 @@ fn require_mask_bool(node: Node<'_, '_>, name: &str, expected: bool) -> Result<(
         let expected = if expected { "true" } else { "false" };
         ensure!(
             value.eq_ignore_ascii_case(expected),
-            "Unsupported Lightroom clone mask {name}"
+            "Unsupported Lightroom retouch mask {name}"
         );
     }
     Ok(())
 }
 
-fn parse_retouch_areas(areas: Node<'_, '_>) -> Result<ParsedClones> {
-    let mut result = ParsedClones::default();
+fn parse_retouch_areas(areas: Node<'_, '_>) -> Result<ParsedRetouch> {
+    let mut result = ParsedRetouch::default();
     for (index, item) in sequence_items(areas, "RetouchAreas")?
         .into_iter()
         .enumerate()
     {
         let area = resource(item)?;
-        if !required(area, "SpotType")?.eq_ignore_ascii_case("clone") {
-            result.skipped_non_clone += 1;
+        let Some(spot_type) = SpotType::parse(required(area, "SpotType")?) else {
+            result.skipped_other += 1;
             continue;
-        }
-        result.spots.push(parse_clone_area(area).with_context(|| {
-            format!("Invalid Lightroom clone in RetouchAreas item {}", index + 1)
-        })?);
+        };
+        let spot = parse_retouch_area(area, spot_type).with_context(|| {
+            format!(
+                "Invalid Lightroom retouch in RetouchAreas item {}",
+                index + 1
+            )
+        })?;
+        result.push(spot_type, spot);
     }
     Ok(result)
 }
 
-fn parse_clone_area(area: Node<'_, '_>) -> Result<CloneSpot> {
-    let masks = structured_property(area, "Masks")?.context("Missing Lightroom clone mask")?;
+fn parse_retouch_area(area: Node<'_, '_>, spot_type: SpotType) -> Result<RetouchSpot> {
+    let masks = structured_property(area, "Masks")?.context("Missing Lightroom retouch mask")?;
     let masks = sequence_items(masks, "Masks")?;
     ensure!(
         masks.len() == 1,
-        "Unsupported Lightroom clone with multiple or missing masks"
+        "Unsupported Lightroom retouch with multiple or missing masks"
     );
     let mask = resource(masks[0])?;
-    let what = required(mask, "What")?;
-    ensure!(
-        what == "Mask/Ellipse",
-        "Unsupported Lightroom clone mask {what}; expected Mask/Ellipse"
-    );
     require_mask_bool(mask, "MaskActive", true)?;
     require_mask_bool(mask, "MaskInverted", false)?;
-    for (name, value) in [
-        ("MaskBlendMode", 0.0),
-        ("MaskValue", 1.0),
-        ("Alpha", 0.0),
-        ("CenterValue", 1.0),
-        ("PerimeterValue", 0.0),
-    ] {
-        require_mask_number(mask, name, value)?;
-    }
+    require_mask_number(mask, "MaskBlendMode", 0.0)?;
+    require_mask_number(mask, "MaskValue", 1.0)?;
+    let feather = required_number(area, "Feather")?;
+    let mask = match required(mask, "What")? {
+        "Mask/Ellipse" => parse_ellipse(mask, spot_type)?,
+        "Mask/Paint" => parse_brush(mask, feather)?,
+        what => anyhow::bail!("Unsupported Lightroom retouch mask {what}"),
+    };
     // Lightroom stores these positions on the uncropped, unrotated scanner
-    // canvas, even when EXIF orientation is set. SizeX and SizeY are radii
-    // expressed relative to the longest image edge.
-    let spot = CloneSpot {
+    // canvas, even when EXIF orientation is set. A brush's source anchor
+    // corresponds to its first dab.
+    let spot = RetouchSpot {
         source: [
             required_number(area, "SourceX")?,
             required_number(area, "OffsetY")?,
         ],
-        destination: [required_number(mask, "X")?, required_number(mask, "Y")?],
-        radius: [
-            required_number(mask, "SizeX")?,
-            required_number(mask, "SizeY")?,
-        ],
-        feather: required_number(area, "Feather")?,
+        mask,
+        feather,
         opacity: required_number(area, "Opacity")?,
     };
     spot.validate()?;
     Ok(spot)
 }
 
-fn parse_retouch_info(info: Node<'_, '_>) -> Result<ParsedClones> {
-    let mut result = ParsedClones::default();
+fn parse_ellipse(mask: Node<'_, '_>, spot_type: SpotType) -> Result<RetouchMask> {
+    require_mask_number(mask, "Alpha", 0.0)?;
+    require_mask_number(mask, "CenterValue", 1.0)?;
+    if let Some(value) = property(mask, "PerimeterValue")? {
+        let value = number(value, "PerimeterValue")?;
+        ensure!(
+            value == 0.0 || (spot_type == SpotType::Heal && value == 1.0),
+            "Unsupported Lightroom retouch mask PerimeterValue"
+        );
+    }
+    // SizeX and SizeY are radii relative to the longest image edge.
+    Ok(RetouchMask::Ellipse {
+        destination: [required_number(mask, "X")?, required_number(mask, "Y")?],
+        radius: [
+            required_number(mask, "SizeX")?,
+            required_number(mask, "SizeY")?,
+        ],
+    })
+}
+
+fn parse_brush(mask: Node<'_, '_>, feather: f64) -> Result<RetouchMask> {
+    require_mask_number(mask, "Flow", 1.0)?;
+    if let Some(center_weight) = property(mask, "CenterWeight")? {
+        let center_weight = number(center_weight, "CenterWeight")?;
+        ensure!(
+            (0.0..=1.0).contains(&center_weight),
+            "Invalid Lightroom retouch mask CenterWeight"
+        );
+    }
+    let points =
+        structured_property(mask, "Dabs")?.context("Missing Lightroom retouch brush dabs")?;
+    let mut dabs = Vec::new();
+    let mut header_seen = false;
+    for item in sequence_items(points, "Dabs")? {
+        ensure!(
+            !item.children().any(|child| child.is_element()),
+            "Expected Lightroom brush dab to contain text"
+        );
+        let fields: Vec<_> = item.text().unwrap_or("").split_whitespace().collect();
+        match fields.as_slice() {
+            ["d", x, y] => dabs.push([number(x, "dab x")?, number(y, "dab y")?]),
+            ["h", value] if dabs.is_empty() && !header_seen => {
+                let rounded = number(value, "dab hardness")?;
+                ensure!(
+                    (rounded - feather).abs() <= 0.0001,
+                    "Unsupported Lightroom retouch brush with a different hardness"
+                );
+                header_seen = true;
+            }
+            _ => anyhow::bail!(
+                "Unsupported Lightroom retouch brush dab command {}",
+                item.text().unwrap_or("")
+            ),
+        }
+    }
+    Ok(RetouchMask::Brush {
+        dabs,
+        radius: required_number(mask, "Radius")?,
+    })
+}
+
+fn parse_retouch_info(info: Node<'_, '_>) -> Result<ParsedRetouch> {
+    let mut result = ParsedRetouch::default();
     for (index, item) in sequence_items(info, "RetouchInfo")?.into_iter().enumerate() {
         ensure!(
             !item.children().any(|child| child.is_element()),
             "Expected Lightroom RetouchInfo item to contain text"
         );
-        let spot = parse_legacy_clone(item.text().unwrap_or(""))
+        let spot = parse_legacy_retouch(item.text().unwrap_or(""))
             .with_context(|| format!("Invalid Lightroom RetouchInfo item {}", index + 1))?;
-        if let Some(spot) = spot {
-            result.spots.push(spot);
+        if let Some((spot_type, spot)) = spot {
+            result.push(spot_type, spot);
         } else {
-            result.skipped_non_clone += 1;
+            result.skipped_other += 1;
         }
     }
     Ok(result)
 }
 
-fn parse_legacy_clone(text: &str) -> Result<Option<CloneSpot>> {
+fn parse_legacy_retouch(text: &str) -> Result<Option<(SpotType, RetouchSpot)>> {
     let mut fields = BTreeMap::new();
     for field in text.split(',') {
         let (key, value) = field
@@ -290,22 +387,24 @@ fn parse_legacy_clone(text: &str) -> Result<Option<CloneSpot>> {
     let kind = fields
         .get("spotType")
         .context("Missing Lightroom RetouchInfo spotType")?;
-    if !kind.eq_ignore_ascii_case("clone") {
+    let Some(spot_type) = SpotType::parse(kind) else {
         return Ok(None);
-    }
+    };
     let read = |key| -> Result<f64> {
         number(
             fields
                 .get(key)
-                .with_context(|| format!("Missing Lightroom clone {key}"))?,
+                .with_context(|| format!("Missing Lightroom retouch {key}"))?,
             key,
         )
     };
     let radius = read("radius")?;
-    let spot = CloneSpot {
+    let spot = RetouchSpot {
         source: [read("sourceX")?, read("sourceY")?],
-        destination: [read("centerX")?, read("centerY")?],
-        radius: [radius; 2],
+        mask: RetouchMask::Ellipse {
+            destination: [read("centerX")?, read("centerY")?],
+            radius: [radius; 2],
+        },
         feather: fields
             .get("feather")
             .map(|value| number(value, "feather"))
@@ -318,7 +417,7 @@ fn parse_legacy_clone(text: &str) -> Result<Option<CloneSpot>> {
             .unwrap_or(1.0),
     };
     spot.validate()?;
-    Ok(Some(spot))
+    Ok(Some((spot_type, spot)))
 }
 
 #[cfg(test)]
@@ -326,12 +425,12 @@ mod tests {
     use super::*;
     use roxmltree::Document;
 
-    fn parse(body: &str) -> Result<ParsedClones> {
+    fn parse(body: &str) -> Result<ParsedRetouch> {
         let xml = format!(
             "<r:RDF xmlns:r=\"{RDF}\" xmlns:lr=\"{CRS}\"><r:Description>{body}</r:Description></r:RDF>"
         );
         let doc = Document::parse(&xml)?;
-        parse_clones(doc.root_element())
+        parse_retouch(doc.root_element())
     }
 
     const MODERN_CLONE: &str = r#"
@@ -348,28 +447,89 @@ mod tests {
 
     const LEGACY_CLONE: &str = "centerX = 0.2, centerY = 0.4, radius = 0.05, sourceState = sourceSetExplicitly, sourceX = 0.75, sourceY = 0.6, spotType = clone";
 
+    const MODERN_HEAL_BRUSH: &str = r#"
+        <r:li>
+          <r:Description lr:SpotType="heal" lr:SourceX="0.75" lr:OffsetY="0.6"
+              lr:Opacity="1" lr:Feather="0.766091">
+            <lr:Masks><r:Seq>
+              <r:li><r:Description lr:What="Mask/Paint" lr:Radius="0.005508"
+                    lr:MaskActive="true" lr:MaskInverted="false" lr:CenterWeight="0.766091"
+                    lr:Flow="1">
+                <lr:Dabs><r:Seq>
+                    <r:li>h 0.7661</r:li>
+                    <r:li>d 0.457493 0.364092</r:li>
+                    <r:li>d 0.456942 0.364983</r:li>
+                </r:Seq></lr:Dabs>
+              </r:Description></r:li>
+            </r:Seq></lr:Masks>
+          </r:Description>
+        </r:li>"#;
+
     #[test]
-    fn imports_modern_ellipse_and_ignores_duplicate_legacy_and_heals() {
+    fn clone_import_ignores_duplicate_legacy_and_generated_retouches() {
         let parsed = parse(&format!(
             r#"<lr:RetouchAreas><r:Seq>
-                <r:li lr:SpotType="heal"/>
                 {MODERN_CLONE}
                 <r:li><lr:SpotType>heal_patchmatch</lr:SpotType></r:li>
             </r:Seq></lr:RetouchAreas>
             <lr:RetouchInfo><r:Seq><r:li>{LEGACY_CLONE}</r:li></r:Seq></lr:RetouchInfo>"#,
         ))
         .unwrap();
-        assert_eq!(parsed.skipped_non_clone, 2);
+        assert_eq!(parsed.skipped_other, 1);
+        assert!(parsed.heals.is_empty());
         assert_eq!(
-            parsed.spots,
-            vec![CloneSpot {
+            parsed.clones,
+            vec![RetouchSpot {
                 source: [0.75, 0.6],
-                destination: [0.2, 0.4],
-                radius: [0.05, 0.06],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.2, 0.4],
+                    radius: [0.05, 0.06],
+                },
                 feather: 0.1,
                 opacity: 0.9,
             }]
         );
+    }
+
+    #[test]
+    fn preserves_order_within_each_retouch_type_and_skips_generated_operations() {
+        let heal_ellipse = MODERN_CLONE
+            .replace("lr:SpotType=\"clone\"", "lr:SpotType=\"heal\"")
+            .replace("lr:Alpha=\"0\"", "lr:Alpha=\"0\" lr:PerimeterValue=\"1\"");
+        let clone_brush =
+            MODERN_HEAL_BRUSH.replace("lr:SpotType=\"heal\"", "lr:SpotType=\"clone\"");
+        let parsed = parse(&format!(
+            r#"<lr:RetouchAreas><r:Seq>
+                {MODERN_HEAL_BRUSH}
+                <r:li lr:SpotType="heal_patchmatch"/>
+                {MODERN_CLONE}
+                {heal_ellipse}
+                {clone_brush}
+            </r:Seq></lr:RetouchAreas>
+            <lr:RetouchInfo><r:Seq><r:li>{LEGACY_CLONE}</r:li></r:Seq></lr:RetouchInfo>"#,
+        ))
+        .unwrap();
+        assert_eq!(parsed.skipped_other, 1);
+        assert_eq!(parsed.clones.len(), 2);
+        assert_eq!(parsed.heals.len(), 2);
+        assert_eq!(
+            parsed.heals[0],
+            RetouchSpot {
+                source: [0.75, 0.6],
+                mask: RetouchMask::Brush {
+                    dabs: vec![[0.457493, 0.364092], [0.456942, 0.364983]],
+                    radius: 0.005508,
+                },
+                feather: 0.766091,
+                opacity: 1.0,
+            }
+        );
+        assert_eq!(parsed.clones[1].mask, parsed.heals[0].mask);
+        assert!(matches!(
+            &parsed.clones[0].mask,
+            RetouchMask::Ellipse { .. }
+        ));
+        assert!(matches!(&parsed.heals[1].mask, RetouchMask::Ellipse { .. }));
     }
 
     #[test]
@@ -388,12 +548,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            parsed.spots,
+            parsed.clones,
             parse(&format!(
                 "<lr:RetouchAreas><r:Seq>{MODERN_CLONE}</r:Seq></lr:RetouchAreas>"
             ))
             .unwrap()
-            .spots
+            .clones
         );
     }
 
@@ -402,16 +562,22 @@ mod tests {
         let parsed = parse(&format!(
             "<lr:RetouchInfo><r:Seq><r:li>{LEGACY_CLONE}</r:li>
               <r:li>{LEGACY_CLONE}, opacity = 0.5, feather = 0.2</r:li>
-              <r:li>spotType = heal</r:li></r:Seq></lr:RetouchInfo>"
+              <r:li>spotType = heal_patchmatch</r:li></r:Seq></lr:RetouchInfo>"
         ))
         .unwrap();
-        assert_eq!(parsed.skipped_non_clone, 1);
-        assert_eq!(parsed.spots.len(), 2);
-        assert_eq!(parsed.spots[0].radius, [0.05; 2]);
-        assert_eq!(parsed.spots[0].feather, 0.0);
-        assert_eq!(parsed.spots[0].opacity, 1.0);
-        assert_eq!(parsed.spots[1].feather, 0.2);
-        assert_eq!(parsed.spots[1].opacity, 0.5);
+        assert_eq!(parsed.skipped_other, 1);
+        assert_eq!(parsed.clones.len(), 2);
+        assert_eq!(
+            parsed.clones[0].mask,
+            RetouchMask::Ellipse {
+                destination: [0.2, 0.4],
+                radius: [0.05; 2]
+            }
+        );
+        assert_eq!(parsed.clones[0].feather, 0.0);
+        assert_eq!(parsed.clones[0].opacity, 1.0);
+        assert_eq!(parsed.clones[1].feather, 0.2);
+        assert_eq!(parsed.clones[1].opacity, 0.5);
         assert!(
             parse(&format!(
                 "<lr:RetouchAreas><r:Seq>{}</r:Seq></lr:RetouchAreas>",
@@ -422,14 +588,57 @@ mod tests {
     }
 
     #[test]
+    fn imports_legacy_ellipse_heal() {
+        let heal = LEGACY_CLONE.replace("spotType = clone", "spotType = heal");
+        let parsed = parse(&format!(
+            "<lr:RetouchInfo><r:Seq><r:li>{heal}, opacity = 0.8, feather = 0.4</r:li></r:Seq></lr:RetouchInfo>",
+        )).unwrap();
+        assert_eq!(
+            parsed.heals[0],
+            RetouchSpot {
+                source: [0.75, 0.6],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.2, 0.4],
+                    radius: [0.05; 2],
+                },
+                opacity: 0.8,
+                feather: 0.4,
+            }
+        );
+    }
+
+    #[test]
     fn rejects_unsupported_or_malformed_modern_clone_masks() {
         for item in [
-            MODERN_CLONE.replace("Mask/Ellipse", "Mask/Paint"),
+            MODERN_CLONE.replace("Mask/Ellipse", "Mask/Unsupported"),
             MODERN_CLONE.replace("lr:Alpha=\"0\"", "lr:Alpha=\"1\""),
             MODERN_CLONE.replace("lr:MaskInverted=\"false\"", "lr:MaskInverted=\"true\""),
             MODERN_CLONE.replace("lr:SizeY=\"0.06\"", "lr:SizeY=\"0\""),
             MODERN_CLONE.replace("lr:OffsetY=\"0.6\"", "lr:OffsetY=\"1.1\""),
             MODERN_CLONE.replace("</r:Seq>", "<r:li/></r:Seq>"),
+        ] {
+            assert!(
+                parse(&format!(
+                    "<lr:RetouchAreas><r:Seq>{item}</r:Seq></lr:RetouchAreas>"
+                ))
+                .is_err(),
+                "Unexpectedly accepted {item}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_or_dynamic_brush_dabs() {
+        for item in [
+            MODERN_HEAL_BRUSH.replace("h 0.7661", "h 0.5"),
+            MODERN_HEAL_BRUSH.replace("d 0.457493 0.364092", "h 0.7661"),
+            MODERN_HEAL_BRUSH.replace("d 0.457493 0.364092", "unknown 0.457493 0.364092"),
+            MODERN_HEAL_BRUSH.replace("d 0.457493 0.364092", "d 0.457493 1.1"),
+            MODERN_HEAL_BRUSH.replace("lr:Flow=\"1\"", "lr:Flow=\"0.5\""),
+            MODERN_HEAL_BRUSH.replace("lr:Radius=\"0.005508\"", "lr:Radius=\"0\""),
+            MODERN_HEAL_BRUSH
+                .replace("<r:li>d 0.457493 0.364092</r:li>", "")
+                .replace("<r:li>d 0.456942 0.364983</r:li>", ""),
         ] {
             assert!(
                 parse(&format!(
@@ -448,7 +657,8 @@ mod tests {
              <lr:RetouchInfo><r:Seq><r:li>{LEGACY_CLONE}</r:li></r:Seq></lr:RetouchInfo>"
         ))
         .unwrap();
-        assert!(parsed.spots.is_empty());
-        assert!(parse("").unwrap().spots.is_empty());
+        assert!(parsed.clones.is_empty());
+        assert!(parsed.heals.is_empty());
+        assert!(parse("").unwrap().clones.is_empty());
     }
 }
