@@ -375,7 +375,7 @@ fn same_snapshot(before: &Metadata, after: &Metadata) -> Result<bool> {
 /// and atomically replace the original only after a complete successful write.
 pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result<()> {
     let json = settings.to_json()?;
-    rewrite_settings_packet(path, |packet| {
+    rewrite_settings_packet(path, |_, packet| {
         let updated = update_packet(packet, &json, replace)?;
         Ok(Some((updated, settings.clone())))
     })?;
@@ -386,16 +386,16 @@ pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result
 /// snapshot. Returning false from the callback leaves the original intact.
 pub(crate) fn update_settings_from_xmp(
     path: &Path,
-    edit: impl FnOnce(Node<'_, '_>, &mut Settings) -> Result<bool>,
+    edit: impl FnOnce(&Path, Node<'_, '_>, &mut Settings) -> Result<bool>,
 ) -> Result<bool> {
-    rewrite_settings_packet(path, |packet| {
+    rewrite_settings_packet(path, |snapshot, packet| {
         let packet = packet.context("DNG does not contain CurveLab settings; run fit first")?;
         let (encoding, xml) = Encoding::decode(packet)?;
         let doc = parse_xml(&xml)?;
         let rdf = rdf_root(&doc)?;
         let mut settings = settings_from_rdf(rdf)
             .context("Migration requires current CurveLab settings; run fit first (use --force to replace older settings)")?;
-        if !edit(rdf, &mut settings)? {
+        if !edit(snapshot, rdf, &mut settings)? {
             return Ok(None);
         }
         let json = settings.to_json()?;
@@ -406,7 +406,7 @@ pub(crate) fn update_settings_from_xmp(
 
 fn rewrite_settings_packet(
     path: &Path,
-    prepare: impl FnOnce(Option<&[u8]>) -> Result<Option<(Vec<u8>, Settings)>>,
+    prepare: impl FnOnce(&Path, Option<&[u8]>) -> Result<Option<(Vec<u8>, Settings)>>,
 ) -> Result<bool> {
     let path = path.canonicalize().context("Could not resolve DNG path")?;
     let parent = path.parent().context("DNG has no parent directory")?;
@@ -437,7 +437,7 @@ fn rewrite_settings_packet(
     ensure!(count == before.len(), "DNG changed while being copied");
 
     let packet = read_packet(&temp_path)?;
-    let Some((updated, settings)) = prepare(packet.as_deref())? else {
+    let Some((updated, settings)) = prepare(&temp_path, packet.as_deref())? else {
         ensure!(
             same_snapshot(&before, &source.metadata()?)?
                 && same_snapshot(&before, &fs::metadata(&path)?)?,
@@ -569,7 +569,7 @@ mod tests {
     fn migrates_clones_atomically_and_preserves_other_settings_and_adobe_xmp() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchMode, RetouchSpot},
+            settings::{RetouchMask, RetouchOperation, RetouchSpot},
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -584,16 +584,17 @@ mod tests {
 
         let mut expected = settings(1.0);
         write_settings(&path, &expected, false).unwrap();
-        expected.retouches.push(RetouchSpot {
-            mode: RetouchMode::Clone,
-            source: [0.75, 0.5],
-            mask: RetouchMask::Ellipse {
-                destination: [0.25, 0.5],
-                radius: [0.1; 2],
-            },
-            feather: 0.0,
-            opacity: 1.0,
-        });
+        expected
+            .retouches
+            .push(RetouchOperation::Clone(RetouchSpot {
+                source: [0.75, 0.5],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.25, 0.5],
+                    radius: [0.1; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            }));
         let result = migrate_lightroom_retouching(&path, false).unwrap();
         assert!(result.updated);
         assert_eq!(result.imported_clones, 1);
@@ -606,7 +607,10 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), migrated);
 
         let mut manual = expected.clone();
-        manual.retouches[0].mask = RetouchMask::Ellipse {
+        let RetouchOperation::Clone(spot) = &mut manual.retouches[0] else {
+            unreachable!()
+        };
+        spot.mask = RetouchMask::Ellipse {
             destination: [0.25, 0.5],
             radius: [0.2; 2],
         };
@@ -624,15 +628,14 @@ mod tests {
     fn migration_without_lightroom_retouching_preserves_manual_spots_even_when_forced() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchMode, RetouchSpot},
+            settings::{RetouchMask, RetouchOperation, RetouchSpot},
         };
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
         fixture(&path, None);
         let mut expected = settings(1.0);
-        expected.retouches.push(RetouchSpot {
-            mode: RetouchMode::Clone,
+        let spot = RetouchSpot {
             source: [0.75, 0.5],
             mask: RetouchMask::Ellipse {
                 destination: [0.25, 0.5],
@@ -640,11 +643,11 @@ mod tests {
             },
             feather: 0.0,
             opacity: 1.0,
-        });
-        expected.retouches.push(RetouchSpot {
-            mode: RetouchMode::Heal,
-            ..expected.retouches[0].clone()
-        });
+        };
+        expected
+            .retouches
+            .push(RetouchOperation::Clone(spot.clone()));
+        expected.retouches.push(RetouchOperation::Heal(spot));
         write_settings(&path, &expected, false).unwrap();
         let before = fs::read(&path).unwrap();
         let result = migrate_lightroom_retouching(&path, true).unwrap();
@@ -658,7 +661,7 @@ mod tests {
     fn migrates_mixed_retouching_in_source_order_and_replaces_atomically() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchMode, RetouchSpot},
+            settings::{RetouchMask, RetouchOperation, RetouchSpot},
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -680,7 +683,6 @@ mod tests {
         // A differing manual heal is already present. The existing list
         // must not change until the replacement decision has succeeded.
         let manual_heal = RetouchSpot {
-            mode: RetouchMode::Heal,
             source: [0.75, 0.5],
             mask: RetouchMask::Ellipse {
                 destination: [0.25, 0.5],
@@ -689,14 +691,13 @@ mod tests {
             feather: 0.0,
             opacity: 1.0,
         };
-        expected.retouches.push(manual_heal);
+        expected.retouches.push(RetouchOperation::Heal(manual_heal));
         write_settings(&path, &expected, false).unwrap();
         let before = fs::read(&path).unwrap();
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         expected.retouches = vec![
-            RetouchSpot {
-                mode: RetouchMode::Heal,
+            RetouchOperation::Heal(RetouchSpot {
                 source: [0.75, 0.5],
                 mask: RetouchMask::Brush {
                     dabs: vec![[0.25, 0.5], [0.35, 0.5]],
@@ -704,9 +705,8 @@ mod tests {
                 },
                 feather: 0.1,
                 opacity: 1.0,
-            },
-            RetouchSpot {
-                mode: RetouchMode::Clone,
+            }),
+            RetouchOperation::Clone(RetouchSpot {
                 source: [0.75, 0.6],
                 mask: RetouchMask::Ellipse {
                     destination: [0.25, 0.6],
@@ -714,9 +714,8 @@ mod tests {
                 },
                 feather: 0.0,
                 opacity: 1.0,
-            },
-            RetouchSpot {
-                mode: RetouchMode::Heal,
+            }),
+            RetouchOperation::Heal(RetouchSpot {
                 source: [0.7, 0.3],
                 mask: RetouchMask::Ellipse {
                     destination: [0.2, 0.3],
@@ -724,7 +723,7 @@ mod tests {
                 },
                 feather: 0.0,
                 opacity: 1.0,
-            },
+            }),
         ];
 
         let result = migrate_lightroom_retouching(&path, true).unwrap();
@@ -748,6 +747,54 @@ mod tests {
         assert_eq!(load_dng(&path).unwrap(), raw_pixels);
         let (_, text) = Encoding::decode(&read_packet(&path).unwrap().unwrap()).unwrap();
         assert!(text.contains(adobe));
+    }
+
+    #[test]
+    fn generated_migration_reuses_binary_data_and_is_atomic_on_missing_references() {
+        use crate::{
+            generated_patch::fixture as generated_fixture, lightroom::migrate_lightroom_retouching,
+            settings::RetouchOperation, tiff_xmp::read_bigtable_blocks,
+        };
+
+        let (file, patch) = generated_fixture();
+        let path = file.path();
+        let references = [patch.patch_digest.as_str(), patch.mask_digest.as_str()];
+        let blocks = read_bigtable_blocks(path, &references).unwrap();
+        let adobe = format!(
+            r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:RetouchAreas><rdf:Seq>
+            <rdf:li crs:SpotType="heal_patchmatch" crs:fill_method="firefly" crs:Opacity="1" crs:pm_patch="{}" crs:pm_patch_mask="{}" crs:pm_gamma_type="1" crs:pm_source_type="full" crs:pm_black_level="0" crs:pm_whole_image_left="0" crs:pm_whole_image_top="0" crs:pm_whole_image_right="4" crs:pm_whole_image_bottom="1" crs:pm_target_left="2" crs:pm_target_top="0" crs:pm_target_right="3" crs:pm_target_bottom="1" crs:pm_remap_info_0="0,1,0,1" crs:pm_remap_info_1="0,1,0,1" crs:pm_remap_info_2="0,1,0,1" crs:pm_mask_remap_info="0,1,0,1"/>
+            </rdf:Seq></crs:RetouchAreas></rdf:Description>"#,
+            patch.patch_digest, patch.mask_digest
+        );
+        let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
+        write_packet(path, xmp.as_bytes()).unwrap();
+        let raw_pixels = load_dng(path).unwrap();
+        let mut expected = settings(1.0);
+        write_settings(path, &expected, false).unwrap();
+        expected
+            .retouches
+            .push(RetouchOperation::Generated(patch.clone()));
+        let result = migrate_lightroom_retouching(path, false).unwrap();
+        assert!(result.updated);
+        assert_eq!(result.imported_generated, 1);
+        assert_eq!(read_settings(path).unwrap(), expected);
+        assert_eq!(load_dng(path).unwrap(), raw_pixels);
+        assert_eq!(read_bigtable_blocks(path, &references).unwrap(), blocks);
+        let migrated = fs::read(path).unwrap();
+        assert!(!migrate_lightroom_retouching(path, false).unwrap().updated);
+        assert_eq!(fs::read(path).unwrap(), migrated);
+
+        let (_, text) = Encoding::decode(&read_packet(path).unwrap().unwrap()).unwrap();
+        assert!(text.contains(&adobe));
+        // Change only the Adobe reference. A forced migration must fail and
+        // leave the already embedded CurveLab settings and all bytes intact.
+        let missing_adobe = adobe.replace(&patch.patch_digest, &"0".repeat(32));
+        let text = text.replace(&adobe, &missing_adobe);
+        write_packet(path, text.as_bytes()).unwrap();
+        let before = fs::read(path).unwrap();
+        assert!(migrate_lightroom_retouching(path, true).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(read_settings(path).unwrap(), expected);
     }
 
     #[test]

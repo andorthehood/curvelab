@@ -90,7 +90,7 @@ pub(crate) fn is_monochrome<T: PartialEq + Sync>(samples: &[T]) -> bool {
         .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2])
 }
 
-fn srgb_decode(component: f64) -> f64 {
+pub(crate) fn srgb_decode(component: f64) -> f64 {
     let value = component.clamp(0.0, 1.0);
     if value <= 0.04045 {
         value / 12.92

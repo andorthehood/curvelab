@@ -6,15 +6,19 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
 
 const XMP_TAG: u16 = 700;
+const BIG_TABLE_DIGESTS: u16 = 52540;
+const BIG_TABLE_OFFSETS: u16 = 52541;
+const BIG_TABLE_BYTE_COUNTS: u16 = 52542;
 const BYTE: u16 = 1;
 const UNDEFINED: u16 = 7;
+const LONG: u16 = 4;
 const MAX_TIFF_SIZE: u64 = u32::MAX as u64;
 
 #[derive(Clone, Copy)]
@@ -68,13 +72,14 @@ struct Directory {
     file_size: u64,
 }
 
-fn read_directory(file: &mut File) -> Result<Directory> {
-    let file_size = file.metadata()?.len();
+fn read_directory(file: &mut (impl Read + Seek)) -> Result<Directory> {
+    let file_size = file.seek(SeekFrom::End(0))?;
     ensure!(
         file_size <= MAX_TIFF_SIZE,
         "DNG exceeds classic TIFF's size limit"
     );
     let mut header = [0; 8];
+    file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut header)
         .context("Truncated TIFF header")?;
     let order = match &header[..4] {
@@ -167,6 +172,133 @@ pub(crate) fn read_packet(path: &Path) -> Result<Option<Vec<u8>>> {
     } else {
         Ok(Some(directory.entries[slot.index][8..8 + count].to_vec()))
     }
+}
+
+impl Directory {
+    fn validate_block(&self, start: u64, size: u64) -> Result<()> {
+        let directory_end = self.offset + 2 + self.entries.len() as u64 * 12 + 4;
+        let end = start + size;
+        ensure!(
+            start >= 8 && end <= self.file_size,
+            "Block extends beyond the TIFF data"
+        );
+        ensure!(
+            end <= self.offset || start >= directory_end,
+            "Block overlaps the TIFF root directory"
+        );
+        Ok(())
+    }
+
+    fn read_block(&self, file: &mut File, start: u64, size: u64) -> Result<Vec<u8>> {
+        self.validate_block(start, size)?;
+        let count = usize::try_from(size).context("BigTable block is too large to read")?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count)
+            .context("Could not allocate BigTable block")?;
+        bytes.resize(count, 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_big_table_tag(&self, file: &mut File, tag: u16, kind: u16) -> Result<Vec<u8>> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| self.order.u16([entry[0], entry[1]]) == tag)
+            .with_context(|| format!("Missing TIFF BigTable tag {tag}"))?;
+        ensure!(
+            self.order.u16(entry[2..4].try_into()?) == kind,
+            "Invalid TIFF BigTable tag {tag} type"
+        );
+        let count = u64::from(self.order.u32(entry[4..8].try_into()?));
+        let size = count * if kind == LONG { 4 } else { 1 };
+        ensure!(size > 0, "Empty TIFF BigTable tag {tag}");
+        if size <= 4 {
+            Ok(entry[8..8 + size as usize].to_vec())
+        } else {
+            let offset = self.order.u32(entry[8..12].try_into()?);
+            self.read_block(file, u64::from(offset), size)
+        }
+    }
+}
+
+/// Validate a BigTable image's isolated TIFF directory before invoking the
+/// image decoder, which expects well-formed directory values.
+pub(crate) fn validate_image_table_tiff(data: &[u8]) -> Result<()> {
+    let directory = read_directory(&mut Cursor::new(data))?;
+    ensure!(
+        directory.next == [0; 4],
+        "Expected one TIFF image in the BigTable block"
+    );
+    for entry in &directory.entries {
+        let kind = directory.order.u16(entry[2..4].try_into()?);
+        let unit: u64 = match kind {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 => 8,
+            _ => anyhow::bail!("Unsupported BigTable TIFF field type {kind}"),
+        };
+        let count = u64::from(directory.order.u32(entry[4..8].try_into()?));
+        ensure!(count > 0, "Empty BigTable TIFF field");
+        let bytes = count * unit;
+        if bytes > 4 {
+            let offset = directory.order.u32(entry[8..12].try_into()?);
+            directory.validate_block(u64::from(offset), bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read the original DNG BigTable image data by digest. No Adobe XMP is
+/// interpreted here, and the original binary data is never rewritten.
+pub(crate) fn read_bigtable_blocks(path: &Path, references: &[&str]) -> Result<Vec<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let directory = read_directory(&mut file)?;
+    let digests = directory.read_big_table_tag(&mut file, BIG_TABLE_DIGESTS, BYTE)?;
+    let offsets = directory.read_big_table_tag(&mut file, BIG_TABLE_OFFSETS, LONG)?;
+    let sizes = directory.read_big_table_tag(&mut file, BIG_TABLE_BYTE_COUNTS, LONG)?;
+    ensure!(
+        digests.len().is_multiple_of(16)
+            && offsets.len() == digests.len() / 4
+            && sizes.len() == offsets.len(),
+        "Mismatched TIFF BigTable digest, offset and byte-count tables"
+    );
+
+    references
+        .iter()
+        .map(|reference| {
+            ensure!(
+                reference.len() == 32 && reference.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "Invalid BigTable digest {reference}"
+            );
+            let mut digest = [0; 16];
+            for (index, byte) in digest.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&reference[2 * index..2 * index + 2], 16)?;
+            }
+            let mut matches = digests
+                .chunks_exact(16)
+                .enumerate()
+                .filter(|(_, entry)| *entry == digest);
+            let (index, _) = matches.next().with_context(|| {
+                format!("Embedded DNG BigTable digest {reference} was not found")
+            })?;
+            ensure!(
+                matches.next().is_none(),
+                "Duplicate embedded DNG BigTable digest {reference}"
+            );
+            let offset = directory
+                .order
+                .u32(offsets[4 * index..4 * index + 4].try_into()?);
+            let size = directory
+                .order
+                .u32(sizes[4 * index..4 * index + 4].try_into()?);
+            ensure!(size > 0, "Empty embedded DNG BigTable block {reference}");
+            directory.read_block(&mut file, u64::from(offset), u64::from(size))
+        })
+        .collect()
 }
 
 fn aligned_end(offset: u64) -> u64 {

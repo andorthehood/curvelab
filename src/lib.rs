@@ -3,6 +3,7 @@ pub mod bezier;
 pub mod color;
 pub mod embedded;
 pub mod fitting;
+mod generated_patch;
 pub mod geometry;
 mod heal;
 pub mod jpeg;

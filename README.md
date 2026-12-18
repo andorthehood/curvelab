@@ -37,13 +37,13 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 
 ### Lightroom retouching migration
 
-After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clone and heal spots from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata. Repeating an identical migration or migrating a photo without classical retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
+After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clones, heals and Firefly-generated removal patches from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
 
 The current version 1 settings require a `retouches` array. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates an empty retouch list, so rerun the migration after refitting a photo with Lightroom retouching.
 
-The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Other operations, including generated removal patches, are reported and skipped. Unsupported classical retouch masks produce an error.
+The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Generated removals reuse the selected replacement image and alpha mask stored in the DNG BigTable. Other operations, including local content-aware removals without a generated alpha mask, are reported and skipped. Unsupported classical retouch masks or missing generated patch data produce an error.
 
-The `render` command applies retouch spots in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones and heals: a later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
+The `render` command applies retouch operations in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones, heals and generated patches. A later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
 
 Cloning copies translated donor pixels with bilinear interpolation. Healing transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both modes blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
 
@@ -123,7 +123,7 @@ Monochrome mode uses the neutral gray axis of the same working-space transfer fu
 
 Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
-The retouch array is empty for an unretouched fit. Each spot specifies its mode, `clone` or `heal`, and the donor and mask geometry. An elliptical clone has this structure:
+The retouch array is empty for an unretouched fit. Classical spots specify their mode, `clone` or `heal`, and the donor and mask geometry. An elliptical clone has this structure:
 
 ```json
 {
@@ -159,11 +159,27 @@ A brush mask stores its drawn dabs in order as normalized positions and one radi
 
 The source coordinate corresponds to the ellipse center or the brush's first dab. The brush mask is the union of its feathered dabs. Healing uses CurveLab's harmonic approximation of classical healing; matching Adobe's proprietary implementation pixel for pixel is outside the stored metadata.
 
+A generated removal stores references to the original DNG image blocks and the parameters needed to composite them.
+
+```json
+{
+  "mode": "generated",
+  "patch_digest": "BD49DCE7621F13CA0F983E5CCE5716C7",
+  "mask_digest": "0F79552DC0A33B31E7DCDFA99A0153C8",
+  "target": [40, 43, 1360, 1684],
+  "remap": [[0.028946364, 0.313939124], [0.008789197, 0.115907528], [0.004791333, 0.053604946]],
+  "gamma": "srgb",
+  "opacity": 1.0
+}
+```
+
+The digests identify the selected RGB patch and alpha mask in the DNG BigTable. Target bounds use uncropped scanner pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear scanner value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the stored mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
+
 ## Limitations
 
 - Designed for 9–16-bit unsigned RGB and monochrome scanner DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
-- Global RGB curves approximate color transformations. Classical clones and heals are supported in the ordered retouch list. Generated removal patches and other adjustments in references can leave residual differences.
+- Global RGB curves approximate color transformations. Classical healing uses an approximation, and unsupported retouch operations and other adjustments in references can leave residual differences.
 
 ## Tests
 
