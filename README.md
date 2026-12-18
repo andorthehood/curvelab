@@ -6,19 +6,23 @@ CurveLab currently accepts linear RGB and monochrome DNGs from scanners or camer
 
 ## Build
 
-Install Rust 1.89 or newer, OpenCV 4 (including `imgproc`, `features2d`, and `calib3d`), Clang/libclang, and pkg-config or CMake. Little CMS is used for reference JPEG color profiles.
+Install Rust 1.89 or newer, Git LFS, OpenCV 4 (including `imgproc`, `features2d`, and `calib3d`), Clang/libclang, and pkg-config or CMake. Little CMS is used for reference JPEG color profiles. Run `git lfs install` before cloning to retrieve the synthetic image fixtures. In an existing checkout, run `git lfs pull`.
 
 On macOS with Homebrew:
 
 ```sh
-brew install opencv pkgconf
+brew install opencv pkgconf git-lfs
+git lfs install
+git lfs pull
 cargo build --release --locked
 ```
 
 On Debian/Ubuntu:
 
 ```sh
-sudo apt install build-essential clang libclang-dev libopencv-dev pkg-config
+sudo apt install build-essential clang libclang-dev libopencv-dev pkg-config git-lfs
+git lfs install
+git lfs pull
 cargo build --release --locked
 ```
 

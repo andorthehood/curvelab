@@ -12,6 +12,7 @@ work, then leave a comment on the issue saying you've started. Use the issue dis
 ## Prerequisites
 
 - Rust 1.89 or newer, with Cargo and rustfmt.
+- Git LFS for the synthetic DNG and JPEG fixtures. Run `git lfs install` before cloning and `git lfs pull` in an existing checkout.
 - OpenCV 4, including `imgproc`, `features2d`, and `calib3d`.
 - Clang/libclang and pkg-config or CMake for the native dependencies.
 
