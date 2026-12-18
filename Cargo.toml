@@ -1,0 +1,19 @@
+[package]
+name = "curvelab"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Fit editable RGB tone curves to film scanner DNGs using reference JPEGs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+jpeg-encoder = "0.7"
+lcms2 = "6"
+opencv = { version = "0.99", default-features = false, features = ["imgproc", "features2d", "calib3d", "clang-runtime"] }
+rand = "0.9"
+rawler = "=0.8.0"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -1,0 +1,20 @@
+name: Rust
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libopencv-dev pkg-config
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Test release build
+        run: cargo test --release --locked

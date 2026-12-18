@@ -1,22 +1,10 @@
-# Xcode
-build/
-DerivedData/
-*.xcodeproj/xcuserdata/
-*.xcworkspace/xcuserdata/
-xcuserdata/
-
-# Swift Package Manager
-.build/
-.swiftpm/
-
-# macOS
+/target/
+/.native/
 .DS_Store
-*.swp
-*~
-
-# Archives
-*.xcarchive
-
-# Code coverage
-*.profraw
-*.profdata
+*.dng
+*.DNG
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.curves.json
