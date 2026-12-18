@@ -1,26 +1,57 @@
 # CurveLab
 
-A Rust CLI for recovering editable color and monochrome curves from film scanner DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped scan's native resolution. The library exposes the same pipeline for a future image editor.
+A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution. The library exposes the same pipeline for a future image editor.
+
+CurveLab currently accepts linear RGB and monochrome DNGs from scanners or cameras. Camera mosaic DNGs require demosaicing first; built-in demosaicing is a future addition.
 
 ## Build
 
-Install Rust 1.89 or newer, OpenCV 4 (including `imgproc`, `features2d`, and `calib3d`), Clang/libclang, and pkg-config or CMake. Little CMS is used for reference JPEG color profiles.
+Install Rust 1.89 or newer, Git LFS, OpenCV 4 (including `imgproc`, `features2d`, and `calib3d`), Clang/libclang, and pkg-config or CMake. Little CMS is used for reference JPEG color profiles. Run `git lfs install` before cloning to retrieve the synthetic image fixtures. In an existing checkout, run `git lfs pull`.
 
 On macOS with Homebrew:
 
 ```sh
-brew install opencv pkgconf
+brew install opencv pkgconf git-lfs
+git lfs install
+git lfs pull
 cargo build --release --locked
 ```
 
 On Debian/Ubuntu:
 
 ```sh
-sudo apt install build-essential clang libclang-dev libopencv-dev pkg-config
+sudo apt install build-essential clang libclang-dev libopencv-dev pkg-config git-lfs
+git lfs install
+git lfs pull
 cargo build --release --locked
 ```
 
 The executable is `target/release/curvelab`. You can also install it with `cargo install --path . --locked`. See the [OpenCV Rust installation instructions](https://github.com/twistedfall/opencv-rust/blob/master/INSTALL.md) for other platforms or custom OpenCV installations.
+
+## Try the synthetic examples
+
+Two entirely synthetic linear DNG/reference JPEG pairs are available in [`tests/fixtures`](tests/fixtures), totaling under 800 KB. They are also used by the CLI integration tests.
+
+![Synthetic color reference](tests/fixtures/color-reference.jpg)
+
+The RGB example contains a clone spot and a linear exposure gradient recorded in Lightroom XMP. Try the entire fitting, migration and rendering workflow from the repository root after building the CLI. Copy the DNG into a temporary directory because fitting and migration embed settings in the input file.
+
+```sh
+demo_dir=$(mktemp -d)
+cp tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
+target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --no-align --method paired
+target/release/curvelab migrate-lightroom-retouching "$demo_dir/color-negative.dng"
+target/release/curvelab migrate-lightroom-gradients "$demo_dir/color-negative.dng"
+target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --method paired --force --preserve-edits
+target/release/curvelab render "$demo_dir/color-negative.dng" -o "$demo_dir/rendered.jpg"
+```
+
+The rendered image is `$demo_dir/rendered.jpg`. For a minimal fitting example using a monochrome DNG without Lightroom metadata, use the [monochrome reference](tests/fixtures/monochrome-reference.jpg) and its paired DNG.
+
+```sh
+cp tests/fixtures/monochrome-negative.dng "$demo_dir/monochrome-negative.dng"
+target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg --no-align --method paired
+```
 
 ## CLI
 
@@ -43,7 +74,7 @@ The current version 1 settings require `retouches` and `gradients` arrays. Use `
 
 The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Remove tool patches reuse the selected replacement image stored in the DNG BigTable. Generated removals reference their stored alpha image, and non-generative removals use the stored brush or ellipse geometry. Unsupported operations are reported and skipped. Invalid retouch masks or missing referenced patch data produce an error.
 
-The `render` command applies retouch operations in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones, heals and removal patches. A later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
+The `render` command applies retouch operations in their saved sequence on the decoded linear DNG pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones, heals and removal patches. A later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
 
 Cloning copies translated donor pixels with bilinear interpolation. Healing transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both modes blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
 
@@ -60,9 +91,11 @@ curvelab migrate-lightroom-gradients scan.dng
 curvelab fit scan.dng reference.jpg --method optimize --force --preserve-edits
 ```
 
-The refit uses the current CurveLab retouches and gradients on the uncropped linear scanner image, then the saved rotation and crop. Geometry can be overridden with the existing fitting options. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
+The refit uses the current CurveLab retouches and gradients on the uncropped linear image, then the saved rotation and crop. Geometry can be overridden with the existing fitting options. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
 
 ### Curve fitting
+
+Automatic fitting currently assumes descending tone curves, as used to invert negatives. The renderer accepts editable ascending curves as well.
 
 - `paired` (default) estimates descending curves from corresponding pixels after alignment.
 - `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. No extra correction parameters are stored.
@@ -74,13 +107,13 @@ The default tolerance is 12 out of 255 RGB levels. It limits the largest absolut
 
 Set a different tolerance with `--control-point-tolerance` (0 requires identical previews). An optional `--max-control-points` sets an upper limit per curve; 0 retains all fitted points. `--quality` controls JPEG output quality (95 by default).
 
-The tolerance was calibrated with eight scanner photographs, including monochrome, flash, sunlight, and retouched examples. Each photograph was fitted with two through six anchors per curve, exported at JPEG quality 95, and visually compared against its six-point render at 800 pixels wide. The smallest maximum channel difference among visually rejected fits was 14 RGB levels in the exported previews. Remeasuring every rejected fit with the runtime's uncompressed, area-resampled sRGB previews moved that boundary to 13. The default of 12 is the largest integer below the most sensitive observed boundary. With a six-point baseline, it matches five of the visually preferred counts and conservatively keeps one extra point in the other three. This calibration is independent of the requested export quality.
+The tolerance was calibrated with eight digitized film negatives, including monochrome, flash, sunlight, and retouched examples. Each photograph was fitted with two through six anchors per curve, exported at JPEG quality 95, and visually compared against its six-point render at 800 pixels wide. The smallest maximum channel difference among visually rejected fits was 14 RGB levels in the exported previews. Remeasuring every rejected fit with the runtime's uncompressed, area-resampled sRGB previews moved that boundary to 13. The default of 12 is the largest integer below the most sensitive observed boundary. With a six-point baseline, it matches five of the visually preferred counts and conservatively keeps one extra point in the other three. This calibration is independent of the requested export quality.
 
 A neutral monochrome scan and neutral reference use one fitted gray curve. Its output remains monochrome. Color scans and tinted references use three independent RGB curves.
 
 ### Crop and rotation
 
-The fitter uses image features to find the scan's rotation and crop. Geometry is relative to the stored scanner pixel orientation.
+The fitter uses image features to find the scan's rotation and crop. Geometry is relative to the stored image orientation.
 
 For a manual alignment, supply the rotation in degrees counterclockwise and the crop as normalized `[left, top, right, bottom]` bounds of the expanded rotated image.
 
@@ -92,7 +125,7 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 ## Embedded settings
 
-CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
+CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the original image samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
 Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and `retouches` and `gradients` arrays. The display color space defines the space used for matching the reference and encoding the rendered image.
 
@@ -133,9 +166,9 @@ For monochrome settings, the `curves` object has this form:
 }
 ```
 
-The matrix converts normalized linear scanner RGB (interpreted as linear sRGB) into linear ProPhoto RGB using D65-to-D50 Bradford adaptation. The gamma and linear toe parameters encode the curve coordinates. After the curves, the renderer reverses the working encoding, applies the inverse matrix, and encodes sRGB. Out-of-gamut RGB values are clipped to the valid range. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code).
+The matrix converts normalized linear RGB (interpreted as linear sRGB) into linear ProPhoto RGB using D65-to-D50 Bradford adaptation. The gamma and linear toe parameters encode the curve coordinates. After the curves, the renderer reverses the working encoding, applies the inverse matrix, and encodes sRGB. Out-of-gamut RGB values are clipped to the valid range. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code).
 
-Monochrome mode uses the neutral gray axis of the same working-space transfer function. Its matrix must preserve neutral gray, and the renderer applies the single intensity curve to a neutral scanner image and produces equal sRGB channels.
+Monochrome mode uses the neutral gray axis of the same working-space transfer function. Its matrix must preserve neutral gray, and the renderer applies the single intensity curve to a neutral input image and produces equal sRGB channels.
 
 Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
@@ -155,7 +188,7 @@ The retouch array is empty for an unretouched fit. Classical spots specify their
 }
 ```
 
-The source and destination centers are normalized `[x, y]` coordinates in the uncropped decoded scanner image, independent of EXIF orientation. Both ellipse radii are fractions of the image's longest edge. Feather is the fraction of the radius occupied by the smooth outer edge, and opacity is the maximum blend amount. Both are in the range 0–1.
+The source and destination centers are normalized `[x, y]` coordinates in the uncropped decoded image, independent of EXIF orientation. Both ellipse radii are fractions of the image's longest edge. Feather is the fraction of the radius occupied by the smooth outer edge, and opacity is the maximum blend amount. Both are in the range 0–1.
 
 A brush mask stores its drawn dabs in order as normalized positions and one radius measured against the longest edge:
 
@@ -207,9 +240,9 @@ Non-generative removals use the same `patch` mode with a geometric mask. The `ge
 
 The non-generative patch pixels already incorporate edge feathering. Tests against saved Lightroom JPEGs showed better results when applying the patch within the original geometric mask and applying opacity once. The geometric mask uses the union of brush dabs or the ellipse, with no additional feathering.
 
-The digests identify the selected RGB patch and any embedded alpha mask in the DNG BigTable. Target bounds use uncropped scanner pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear scanner value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the selected mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
+The digests identify the selected RGB patch and any embedded alpha mask in the DNG BigTable. Target bounds use uncropped image pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear input value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the selected mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
 
-The `gradients` array stores individual exposure adjustments. A linear gradient describes the points at zero and full mask strength. A radial gradient describes the unrotated ellipse bounds, its rotation, feather fraction and whether the effect applies inside the ellipse. The coordinates refer to the uncropped scanner image's width and height and may extend outside the image.
+The `gradients` array stores individual exposure adjustments. A linear gradient describes the points at zero and full mask strength. A radial gradient describes the unrotated ellipse bounds, its rotation, feather fraction and whether the effect applies inside the ellipse. The coordinates refer to the uncropped image's width and height and may extend outside the image.
 
 ```json
 {
@@ -235,11 +268,11 @@ The `gradients` array stores individual exposure adjustments. A linear gradient 
 }
 ```
 
-The linear gradient uses a smoothstep transition between its zero and full points. The radial gradient uses a linear ramp across the feathered portion of its radius. For a mask weight `w` between 0 and 1, the renderer multiplies the linear scanner samples by `2^(exposure_stops × w)` after retouching and before geometry and tone curves. Positive exposure increases scanner values and can darken an inverted negative. This simple exposure model approximates Lightroom's local adjustments without depending on its development engine.
+The linear gradient uses a smoothstep transition between its zero and full points. The radial gradient uses a linear ramp across the feathered portion of its radius. For a mask weight `w` between 0 and 1, the renderer multiplies the linear input samples by `2^(exposure_stops × w)` after retouching and before geometry and tone curves. Positive exposure increases linear input values and can darken an inverted negative. This simple exposure model approximates Lightroom's local adjustments without depending on its development engine.
 
 ## Limitations
 
-- Designed for 9–16-bit unsigned RGB and monochrome scanner DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
+- Designed for 9–16-bit unsigned RGB and monochrome linear DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing before use.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
 - Global RGB curves approximate color transformations. Classical healing uses an approximation, and unsupported retouch operations and other adjustments in references can leave residual differences.
 
@@ -248,6 +281,8 @@ The linear gradient uses a smoothstep transition between its zero and full point
 ```sh
 cargo test --release --locked
 ```
+
+Run the end-to-end CLI tests on the synthetic linear DNG/reference pairs with `cargo test --release --locked --test cli_workflow`.
 
 ## License
 

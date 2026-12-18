@@ -50,7 +50,7 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
         (CurveInterpolation::PchipBezier, CurveSet::Monochrome { gray }) => {
             ensure!(
                 is_monochrome(scan.as_raw()),
-                "Monochrome curves require a neutral scanner image"
+                "Monochrome curves require a neutral input image"
             );
             settings.color_transform.validate_neutral_axis()?;
             let curve = PreparedBezier::new(gray)?;
@@ -71,7 +71,7 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
         .context("Invalid rendered image dimensions")
 }
 
-/// Apply retouches, then exposure gradients and geometry, returning linear scanner RGB.
+/// Apply retouches, then exposure gradients and geometry, returning linear RGB.
 /// A scan with saved patch operations requires its source DNG to read the embedded patches.
 pub fn prepare_scan(
     scan: &Rgb32FImage,

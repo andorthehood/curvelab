@@ -40,7 +40,7 @@ impl PreparedGradient {
                 let length = dx.hypot(dy);
                 ensure!(
                     length.is_finite() && length > 0.0,
-                    "Linear gradient endpoints must remain distinct in scanner coordinates"
+                    "Linear gradient endpoints must remain distinct in image coordinates"
                 );
                 Mask::Linear {
                     origin,
@@ -66,7 +66,7 @@ impl PreparedGradient {
                     radii
                         .iter()
                         .all(|radius| radius.is_finite() && *radius > 0.0),
-                    "Invalid radial gradient dimensions in scanner coordinates"
+                    "Invalid radial gradient dimensions in image coordinates"
                 );
                 let (sine, cosine) = rotation.rem_euclid(360.0).to_radians().sin_cos();
                 Mask::Radial {
@@ -136,7 +136,7 @@ pub(crate) fn apply_gradients(scan: &mut Rgb32FImage, gradients: &[Gradient]) ->
     let (width, height) = scan.dimensions();
     ensure!(
         width > 0 && height > 0,
-        "Invalid scanner dimensions for gradients"
+        "Invalid image dimensions for gradients"
     );
     let longest = f64::from(width.max(height));
     let scale = [f64::from(width) / longest, f64::from(height) / longest];

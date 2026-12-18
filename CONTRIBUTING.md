@@ -12,6 +12,7 @@ work, then leave a comment on the issue saying you've started. Use the issue dis
 ## Prerequisites
 
 - Rust 1.89 or newer, with Cargo and rustfmt.
+- Git LFS for the synthetic DNG and JPEG fixtures. Run `git lfs install` before cloning and `git lfs pull` in an existing checkout.
 - OpenCV 4, including `imgproc`, `features2d`, and `calib3d`.
 - Clang/libclang and pkg-config or CMake for the native dependencies.
 
@@ -26,7 +27,7 @@ cargo build --release --locked
 cargo run --release --locked -- --help
 ```
 
-See the [CLI examples](README.md#cli) for fitting a scan, migrating Lightroom edits, rendering, and inspecting the embedded JSON.
+See the [runnable synthetic examples](README.md#try-the-synthetic-examples) to try fitting, migrating Lightroom edits and rendering with the included fixture pairs. The [CLI reference](README.md#cli) also covers inspecting the embedded JSON.
 
 ## Finding Your Way Around
 
@@ -50,7 +51,7 @@ cargo test --release --locked
 ```
 
 Use a test-name filter for a focused run, for example `cargo test --release --locked lightroom`.
-The tests use small synthetic images and DNG fixtures, so you can work on CurveLab without a personal collection of scans.
+Run `cargo test --release --locked --test cli_workflow` for the end-to-end CLI tests. The tests use small synthetic images and DNG fixtures, so you can work on CurveLab without a personal collection of DNG files.
 
 For a refactor, preserve the current rendered pixels and settings behavior. For a change to the image processing algorithms,
 compare representative reference JPEGs and renders when possible. Run experiments on copies of your DNGs because `fit`, `set`, and the migration commands update their embedded settings.

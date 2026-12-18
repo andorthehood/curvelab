@@ -8,7 +8,7 @@ use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
 
 #[derive(Args)]
 pub(super) struct RenderArgs {
-    /// Original scanner DNG (RGB or monochrome).
+    /// Original linear DNG (RGB or monochrome).
     dng: PathBuf,
     #[command(flatten)]
     options: OutputArgs,

@@ -7,3 +7,5 @@
 *.jpeg
 *.JPG
 *.JPEG
+!tests/fixtures/*.dng
+!tests/fixtures/*.jpg

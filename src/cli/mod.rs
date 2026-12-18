@@ -18,7 +18,7 @@ use set::SetArgs;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Fit editable RGB curves from film scanner DNGs and reference JPEGs"
+    about = "Fit editable tone curves from linear DNGs and reference JPEGs"
 )]
 struct Cli {
     #[command(subcommand)]

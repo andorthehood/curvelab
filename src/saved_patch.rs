@@ -237,7 +237,7 @@ pub(crate) fn apply_saved_patch(
     let [_, _, right, bottom] = patch.target;
     ensure!(
         right <= scan.width() && bottom <= scan.height(),
-        "Saved patch target extends beyond the scanner image"
+        "Saved patch target extends beyond the input image"
     );
     let (rgb, mask) = load_patch(path, patch)?;
     match &patch.mask {

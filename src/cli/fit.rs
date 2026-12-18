@@ -18,7 +18,7 @@ use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
 
 #[derive(Args)]
 pub(super) struct FitArgs {
-    /// Original scanner DNG (RGB or monochrome).
+    /// Original linear DNG (RGB or monochrome).
     dng: PathBuf,
     /// Positive reference JPEG.
     reference: PathBuf,

@@ -1,0 +1,231 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use curvelab::{
+    scan::load_dng,
+    settings::{
+        CurveSet, Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot,
+        SETTINGS_VERSION, Settings,
+    },
+};
+use image::RgbImage;
+use tempfile::TempDir;
+
+fn fixture_directory() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn with_fixtures(files: &[&str]) -> TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    for file in files {
+        fs::copy(fixture_directory().join(file), temp.path().join(file)).unwrap();
+    }
+    temp
+}
+
+fn run(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_curvelab"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "curvelab {args:?} failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn inspect(directory: &Path, dng: &str) -> Settings {
+    Settings::from_json(&run(directory, &["inspect", dng])).unwrap()
+}
+
+fn decoded_jpeg(path: &Path) -> RgbImage {
+    image::open(path).unwrap().to_rgb8()
+}
+
+fn mean_channel_error(actual: &RgbImage, reference: &RgbImage) -> f64 {
+    assert_eq!(actual.dimensions(), reference.dimensions());
+    actual
+        .as_raw()
+        .iter()
+        .zip(reference.as_raw())
+        .map(|(&actual, &reference)| f64::from(actual.abs_diff(reference)))
+        .sum::<f64>()
+        / actual.as_raw().len() as f64
+}
+
+fn assert_reference_match(actual: &RgbImage, reference: &RgbImage, tolerance: f64) -> f64 {
+    let mean_error = mean_channel_error(actual, reference);
+    assert!(
+        mean_error <= tolerance,
+        "mean absolute RGB channel error {mean_error:.3} exceeds {tolerance} levels"
+    );
+    mean_error
+}
+
+#[test]
+fn color_negative_fit_migrate_refit_and_render() {
+    let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
+    let directory = temp.path();
+    let dng = directory.join("color-negative.dng");
+    let original = load_dng(&dng).unwrap();
+    assert_eq!(original.dimensions(), (384, 256));
+
+    run(
+        directory,
+        &[
+            "fit",
+            "color-negative.dng",
+            "color-reference.jpg",
+            "--no-align",
+            "--method",
+            "paired",
+            "--output",
+            "initial.jpg",
+        ],
+    );
+    let fitted = inspect(directory, "color-negative.dng");
+    assert_eq!(fitted.version, SETTINGS_VERSION);
+    assert_eq!(fitted.rotation, 0.0);
+    assert_eq!(fitted.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert!(matches!(fitted.curves, CurveSet::Rgb { .. }));
+    assert!(fitted.retouches.is_empty());
+    assert!(fitted.gradients.is_empty());
+
+    run(
+        directory,
+        &["migrate-lightroom-retouching", "color-negative.dng"],
+    );
+    run(
+        directory,
+        &["migrate-lightroom-gradients", "color-negative.dng"],
+    );
+    let migrated = inspect(directory, "color-negative.dng");
+    let expected_retouches = vec![RetouchOperation::Clone(RetouchSpot {
+        source: [0.25, 0.1875],
+        mask: RetouchMask::Ellipse {
+            destination: [0.75, 0.1875],
+            radius: [0.0625, 0.046875],
+        },
+        feather: 0.25,
+        opacity: 1.0,
+    })];
+    let expected_gradients = vec![Gradient {
+        mask: GradientMask::Linear {
+            zero: [0.55, 0.5],
+            full: [0.95, 0.5],
+        },
+        exposure_stops: 0.25,
+    }];
+    assert_eq!(migrated.retouches, expected_retouches);
+    assert_eq!(migrated.gradients, expected_gradients);
+    assert_eq!(migrated.curves, fitted.curves);
+    assert_eq!(migrated.crop, fitted.crop);
+    assert_eq!(migrated.rotation, fitted.rotation);
+
+    run(
+        directory,
+        &[
+            "fit",
+            "color-negative.dng",
+            "color-reference.jpg",
+            "--force",
+            "--preserve-edits",
+            "--method",
+            "paired",
+            "--output",
+            "refit.jpg",
+        ],
+    );
+    let refitted = inspect(directory, "color-negative.dng");
+    assert_eq!(refitted.retouches, expected_retouches);
+    assert_eq!(refitted.gradients, expected_gradients);
+    assert_eq!(refitted.crop, fitted.crop);
+    assert_eq!(refitted.rotation, fitted.rotation);
+    assert!(matches!(refitted.curves, CurveSet::Rgb { .. }));
+
+    let embedded_bytes = fs::read(&dng).unwrap();
+    run(
+        directory,
+        &["migrate-lightroom-retouching", "color-negative.dng"],
+    );
+    run(
+        directory,
+        &["migrate-lightroom-gradients", "color-negative.dng"],
+    );
+    assert_eq!(fs::read(&dng).unwrap(), embedded_bytes);
+    assert_eq!(load_dng(&dng).unwrap(), original);
+
+    run(
+        directory,
+        &["render", "color-negative.dng", "--output", "rendered.jpg"],
+    );
+    let rendered = decoded_jpeg(&directory.join("rendered.jpg"));
+    let reference = decoded_jpeg(&directory.join("color-reference.jpg"));
+    assert_eq!(rendered, decoded_jpeg(&directory.join("refit.jpg")));
+    let refitted_error = assert_reference_match(&rendered, &reference, 4.0);
+    let initial_error =
+        mean_channel_error(&decoded_jpeg(&directory.join("initial.jpg")), &reference);
+    assert!(
+        refitted_error < initial_error,
+        "refitting did not improve reference error: {initial_error:.3} → {refitted_error:.3}"
+    );
+}
+
+#[test]
+fn monochrome_negative_fits_and_renders_neutral_pixels() {
+    let temp = with_fixtures(&["monochrome-negative.dng", "monochrome-reference.jpg"]);
+    let directory = temp.path();
+    let dng = directory.join("monochrome-negative.dng");
+    let original = load_dng(&dng).unwrap();
+    assert_eq!(original.dimensions(), (320, 216));
+
+    run(
+        directory,
+        &[
+            "fit",
+            "monochrome-negative.dng",
+            "monochrome-reference.jpg",
+            "--no-align",
+            "--method",
+            "paired",
+            "--output",
+            "fitted.jpg",
+        ],
+    );
+    let settings = inspect(directory, "monochrome-negative.dng");
+    assert_eq!(settings.version, SETTINGS_VERSION);
+    assert_eq!(settings.rotation, 0.0);
+    assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert!(matches!(settings.curves, CurveSet::Monochrome { .. }));
+    assert!(settings.retouches.is_empty());
+    assert!(settings.gradients.is_empty());
+    assert_eq!(load_dng(&dng).unwrap(), original);
+
+    run(
+        directory,
+        &[
+            "render",
+            "monochrome-negative.dng",
+            "--output",
+            "rendered.jpg",
+        ],
+    );
+    let rendered = decoded_jpeg(&directory.join("rendered.jpg"));
+    let reference = decoded_jpeg(&directory.join("monochrome-reference.jpg"));
+    assert_eq!(rendered, decoded_jpeg(&directory.join("fitted.jpg")));
+    assert!(
+        rendered
+            .pixels()
+            .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2])
+    );
+    // The default adaptive tolerance gives about 4.3 levels of mean error on
+    // this fixture. Leave room for fitting and JPEG rounding across platforms.
+    assert_reference_match(&rendered, &reference, 6.0);
+}
