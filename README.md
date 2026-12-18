@@ -248,3 +248,7 @@ The linear gradient uses a smoothstep transition between its zero and full point
 ```sh
 cargo test --release --locked
 ```
+
+## License
+
+CurveLab is licensed under the [MIT License](LICENSE). Third-party dependencies retain their respective licenses, including Rawler's LGPL 2.1 license.
