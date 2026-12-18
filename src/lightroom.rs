@@ -1,4 +1,7 @@
-//! Import Lightroom's stored retouch operations into CurveLab's embedded settings.
+//! Import Lightroom's stored edits into CurveLab's embedded settings.
+
+mod gradients;
+pub use gradients::{GradientMigration, migrate_lightroom_gradients};
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -204,14 +207,14 @@ fn property<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Option<&'a
 fn required<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<&'a str> {
     property(node, name)?
         .filter(|value| !value.is_empty())
-        .with_context(|| format!("Missing Lightroom retouch {name}"))
+        .with_context(|| format!("Missing Lightroom property {name}"))
 }
 
 fn number(value: &str, name: &str) -> Result<f64> {
     let parsed = value
         .parse::<f64>()
-        .with_context(|| format!("Invalid Lightroom retouch {name}"))?;
-    ensure!(parsed.is_finite(), "Invalid Lightroom retouch {name}");
+        .with_context(|| format!("Invalid Lightroom property {name}"))?;
+    ensure!(parsed.is_finite(), "Invalid Lightroom property {name}");
     Ok(parsed)
 }
 

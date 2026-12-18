@@ -4,12 +4,12 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use curvelab::{
     color::ColorTransform,
-    embedded::{has_settings, write_settings},
+    embedded::{has_settings, read_settings, write_settings},
     fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, FitMethod, fit_curves_with_tolerance},
     geometry::{apply_geometry, validate_geometry},
     jpeg::load_reference,
     registration::estimate_geometry,
-    renderer::render_curves,
+    renderer::{prepare_scan, render_curves},
     scan::load_dng,
     settings::{CurveSet, Settings},
 };
@@ -46,6 +46,9 @@ pub(super) struct FitArgs {
     /// Manual crop in normalized coordinates of the rotated scan.
     #[arg(long, num_args = 4, value_names = ["LEFT", "TOP", "RIGHT", "BOTTOM"])]
     crop: Option<Vec<f64>>,
+    /// Refit curves with the embedded retouch operations and gradients, keeping them in the DNG.
+    #[arg(long, requires = "force")]
+    preserve_edits: bool,
     #[command(flatten)]
     options: OutputArgs,
 }
@@ -77,6 +80,11 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         "{} already contains CurveLab settings; use --force to replace them",
         args.dng.display()
     );
+    let mut existing = if args.preserve_edits {
+        Some(read_settings(&args.dng).context("Cannot refit without current CurveLab settings")?)
+    } else {
+        None
+    };
     let manual = if args.no_align || args.rotation.is_some() || args.crop.is_some() {
         let rotation = args.rotation.unwrap_or(0.0);
         let crop = args
@@ -90,11 +98,18 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     };
     let scan = load_dng(&args.dng).context("Cannot load the negative scan")?;
     let reference = load_reference(&args.reference).context("Cannot load the reference JPEG")?;
-    let (rotation, crop) = match manual {
-        Some(geometry) => geometry,
-        None => estimate_geometry(&scan, &reference)?,
+    let (rotation, crop) = match (manual, existing.as_ref()) {
+        (Some(geometry), _) => geometry,
+        (None, Some(settings)) => (settings.rotation, settings.crop),
+        (None, None) => estimate_geometry(&scan, &reference)?,
     };
-    let scan = apply_geometry(&scan, rotation, crop)?;
+    let scan = if let Some(settings) = existing.as_mut() {
+        settings.rotation = rotation;
+        settings.crop = crop;
+        prepare_scan(&scan, settings, Some(&args.dng))?
+    } else {
+        apply_geometry(&scan, rotation, crop)?
+    };
     let method = args.method.unwrap_or(if args.no_align {
         FitMethod::Histogram
     } else {
@@ -109,7 +124,11 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         method,
         args.control_point_tolerance,
     )?;
-    let settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
+    let mut settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
+    if let Some(existing) = existing {
+        settings.retouches = existing.retouches;
+        settings.gradients = existing.gradients;
+    }
     let image = render_curves(&scan, &settings)?;
     let staged = stage_jpeg(&destination, &image, args.options.quality)?;
     write_settings(&args.dng, &settings, args.options.force)?;
@@ -164,6 +183,39 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn preserve_edits_requires_force_and_is_explicit() {
+        assert!(
+            Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--preserve-edits"
+            ])
+            .is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "curvelab",
+            "fit",
+            "scan.dng",
+            "reference.jpg",
+            "--force",
+            "--preserve-edits",
+        ])
+        .unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command")
+        };
+        assert!(args.preserve_edits);
+        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg", "--force"])
+            .unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command")
+        };
+        assert!(!args.preserve_edits);
     }
 
     #[test]

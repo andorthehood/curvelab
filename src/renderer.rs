@@ -1,4 +1,4 @@
-//! Render native-resolution scan pixels with saved retouch operations, geometry and curves.
+//! Render native-resolution scan pixels with retouch operations, gradients, geometry and curves.
 
 use std::path::Path;
 
@@ -10,6 +10,7 @@ use crate::{
     bezier::PreparedBezier,
     color::is_monochrome,
     geometry::apply_geometry,
+    gradients::apply_gradients,
     retouch::apply_retouches,
     settings::{CurveInterpolation, CurveSet, DisplayColorSpace, Settings},
 };
@@ -70,20 +71,31 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
         .context("Invalid rendered image dimensions")
 }
 
-/// Apply retouch operations in saved order, then geometry and color or monochrome curves.
+/// Apply retouches, then exposure gradients and geometry, returning linear scanner RGB.
 /// A scan with saved patch operations requires its source DNG to read the embedded patches.
+pub fn prepare_scan(
+    scan: &Rgb32FImage,
+    settings: &Settings,
+    source_dng: Option<&Path>,
+) -> Result<Rgb32FImage> {
+    if settings.retouches.is_empty() && settings.gradients.is_empty() {
+        return apply_geometry(scan, settings.rotation, settings.crop);
+    }
+    let mut adjusted = scan.clone();
+    if !settings.retouches.is_empty() {
+        apply_retouches(&mut adjusted, &settings.retouches, source_dng)?;
+    }
+    apply_gradients(&mut adjusted, &settings.gradients)?;
+    apply_geometry(&adjusted, settings.rotation, settings.crop)
+}
+
+/// Apply scan edits and geometry before rendering the color or monochrome curves.
 pub fn render(
     scan: &Rgb32FImage,
     settings: &Settings,
     source_dng: Option<&Path>,
 ) -> Result<RgbImage> {
-    let cropped = if settings.retouches.is_empty() {
-        apply_geometry(scan, settings.rotation, settings.crop)?
-    } else {
-        let mut retouched = scan.clone();
-        apply_retouches(&mut retouched, &settings.retouches, source_dng)?;
-        apply_geometry(&retouched, settings.rotation, settings.crop)?
-    };
+    let cropped = prepare_scan(scan, settings, source_dng)?;
     render_curves(&cropped, settings)
 }
 
@@ -91,7 +103,7 @@ pub fn render(
 mod tests {
     use super::*;
     use crate::color::ColorTransform;
-    use crate::settings::{RetouchMask, RetouchOperation, RetouchSpot};
+    use crate::settings::{Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot};
     use image::Rgb;
 
     #[test]
@@ -179,6 +191,54 @@ mod tests {
         assert_ne!(after.get_pixel(1, 1), before.get_pixel(1, 1));
         assert_eq!(after.get_pixel(2, 1), before.get_pixel(2, 1));
         assert!(is_monochrome(after.as_raw()));
+    }
+
+    #[test]
+    fn gradients_use_uncropped_canvas_after_retouches_before_curves() {
+        let scan = Rgb32FImage::from_pixel(6, 4, Rgb([0.25; 3]));
+        let mut settings = Settings::new(
+            90.0,
+            [0.0, 0.0, 1.0, 0.5],
+            ColorTransform::prophoto(),
+            CurveSet::Monochrome {
+                gray: vec![[0.0, 1.0], [1.0, 0.0]],
+            },
+        );
+        settings
+            .retouches
+            .push(RetouchOperation::Clone(RetouchSpot {
+                source: [1.5 / 6.0, 1.5 / 4.0],
+                mask: RetouchMask::Ellipse {
+                    destination: [4.5 / 6.0, 1.5 / 4.0],
+                    radius: [0.4 / 6.0; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            }));
+        settings.gradients.push(Gradient {
+            mask: GradientMask::Linear {
+                zero: [3.5 / 6.0, 0.0],
+                full: [1.5 / 6.0, 0.0],
+            },
+            exposure_stops: 1.0,
+        });
+        // The donor is at full gradient strength but lies outside the crop.
+        // Its clone is applied before the gradient, in the zero-weight region.
+        let adjusted = prepare_scan(&scan, &settings, None).unwrap();
+        assert_eq!(adjusted.dimensions(), (4, 3));
+        assert_eq!(*adjusted.get_pixel(1, 1), Rgb([0.25; 3]));
+
+        // The same scan region becomes darker after a positive raw exposure
+        // adjustment because the curves are descending (a negative scan).
+        settings.gradients[0].mask = GradientMask::Linear {
+            zero: [2.5 / 6.0, 0.0],
+            full: [4.5 / 6.0, 0.0],
+        };
+        let with_gradient = render(&scan, &settings, None).unwrap();
+        settings.gradients.clear();
+        let without_gradient = render(&scan, &settings, None).unwrap();
+        assert!(with_gradient.get_pixel(1, 1)[0] < without_gradient.get_pixel(1, 1)[0]);
+        assert!(is_monochrome(with_gradient.as_raw()));
     }
 
     #[test]

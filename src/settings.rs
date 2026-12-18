@@ -214,6 +214,76 @@ impl RetouchSpot {
     }
 }
 
+/// A spatial exposure adjustment in the uncropped scanner pixel space.
+/// Coordinates are relative to the image width and height and may extend
+/// beyond the canvas.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GradientMask {
+    Linear {
+        /// Points on the zero- and full-strength lines, respectively.
+        zero: [f64; 2],
+        full: [f64; 2],
+    },
+    Radial {
+        /// Unrotated ellipse bounds: left, top, right, bottom.
+        bounds: [f64; 4],
+        /// Ellipse rotation in degrees.
+        rotation: f64,
+        /// Fraction of the radius occupied by the transition.
+        feather: f64,
+        /// Whether the adjustment affects the interior of the ellipse.
+        inside: bool,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gradient {
+    pub mask: GradientMask,
+    pub exposure_stops: f64,
+}
+
+impl Gradient {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.exposure_stops.is_finite() && self.exposure_stops.exp2().is_finite(),
+            "Invalid gradient exposure"
+        );
+        match &self.mask {
+            GradientMask::Linear { zero, full } => {
+                let dx = full[0] - zero[0];
+                let dy = full[1] - zero[1];
+                let length = dx.hypot(dy);
+                ensure!(
+                    length.is_finite() && length > 0.0,
+                    "Linear gradient endpoints must be finite and distinct"
+                );
+            }
+            GradientMask::Radial {
+                bounds,
+                rotation,
+                feather,
+                ..
+            } => {
+                let [left, top, right, bottom] = *bounds;
+                let width = right - left;
+                let height = bottom - top;
+                ensure!(
+                    width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
+                    "Invalid radial gradient bounds"
+                );
+                ensure!(rotation.is_finite(), "Invalid radial gradient rotation");
+                ensure!(
+                    (0.0..=1.0).contains(feather),
+                    "Invalid radial gradient feather"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -225,6 +295,7 @@ pub struct Settings {
     pub color_transform: ColorTransform,
     pub curves: CurveSet,
     pub retouches: Vec<RetouchOperation>,
+    pub gradients: Vec<Gradient>,
 }
 
 impl Settings {
@@ -243,6 +314,7 @@ impl Settings {
             color_transform,
             curves,
             retouches: Vec::new(),
+            gradients: Vec::new(),
         }
     }
 
@@ -274,6 +346,11 @@ impl Settings {
             operation
                 .validate()
                 .with_context(|| format!("Invalid retouch operation {}", index + 1))?;
+        }
+        for (index, gradient) in self.gradients.iter().enumerate() {
+            gradient
+                .validate()
+                .with_context(|| format!("Invalid gradient {}", index + 1))?;
         }
         Ok(())
     }
@@ -404,6 +481,7 @@ mod tests {
         assert_eq!(value["display_color_space"], "srgb");
         assert_eq!(value["curves"]["mode"], "rgb");
         assert_eq!(value["retouches"], serde_json::json!([]));
+        assert_eq!(value["gradients"], serde_json::json!([]));
         assert_eq!(decoded, settings);
     }
 
@@ -616,10 +694,109 @@ mod tests {
             "color_transform",
             "curves",
             "retouches",
+            "gradients",
         ] {
             let mut incomplete = settings.clone();
             incomplete.as_object_mut().unwrap().remove(field);
             assert!(Settings::from_json(&incomplete.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn gradients_round_trip_with_off_canvas_coordinates() {
+        let mut settings = identity_settings();
+        settings.gradients = vec![
+            Gradient {
+                mask: GradientMask::Radial {
+                    bounds: [0.754019, 0.707479, 0.975715, 1.07545],
+                    rotation: 0.0,
+                    feather: 0.5,
+                    inside: true,
+                },
+                exposure_stops: 0.28,
+            },
+            Gradient {
+                mask: GradientMask::Linear {
+                    zero: [0.344717, 0.540372],
+                    full: [-0.077359, 0.537388],
+                },
+                exposure_stops: 0.13,
+            },
+        ];
+        let json = settings.to_json().unwrap();
+        assert!(json.contains("\"full\": [-0.077359, 0.537388]"));
+        assert_eq!(Settings::from_json(&json).unwrap(), settings);
+        let value = serde_json::to_value(&settings).unwrap();
+        assert_eq!(value["gradients"][0]["mask"]["shape"], "radial");
+        assert_eq!(value["gradients"][1]["mask"]["shape"], "linear");
+        for field in ["mask", "exposure_stops"] {
+            let mut incomplete = value.clone();
+            incomplete["gradients"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(Settings::from_json(&incomplete.to_string()).is_err());
+        }
+        let mut unknown = value;
+        unknown["gradients"][0]["mask"]["extra"] = serde_json::json!(true);
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_gradient_geometry_and_exposure() {
+        let valid = Gradient {
+            mask: GradientMask::Radial {
+                bounds: [0.1, 0.2, 0.8, 0.9],
+                rotation: 45.0,
+                feather: 0.5,
+                inside: true,
+            },
+            exposure_stops: -0.5,
+        };
+        valid.validate().unwrap();
+        for invalid in [
+            Gradient {
+                exposure_stops: f64::NAN,
+                ..valid.clone()
+            },
+            Gradient {
+                exposure_stops: 1024.0,
+                ..valid.clone()
+            },
+            Gradient {
+                mask: GradientMask::Linear {
+                    zero: [0.1; 2],
+                    full: [0.1; 2],
+                },
+                ..valid.clone()
+            },
+            Gradient {
+                mask: GradientMask::Linear {
+                    zero: [f64::INFINITY, 0.3],
+                    full: [0.2, 0.3],
+                },
+                ..valid.clone()
+            },
+            Gradient {
+                mask: GradientMask::Radial {
+                    bounds: [0.0, 0.0, 0.0, 0.8],
+                    rotation: 0.0,
+                    feather: 0.5,
+                    inside: true,
+                },
+                ..valid.clone()
+            },
+            Gradient {
+                mask: GradientMask::Radial {
+                    bounds: [0.0, 0.0, 0.8, 0.8],
+                    rotation: 0.0,
+                    feather: 1.1,
+                    inside: true,
+                },
+                ..valid.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
         }
     }
 
