@@ -71,7 +71,7 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
 }
 
 /// Apply retouch operations in saved order, then geometry and color or monochrome curves.
-/// A scan with generated retouch operations requires its source DNG to read the embedded patches.
+/// A scan with saved patch operations requires its source DNG to read the embedded patches.
 pub fn render(
     scan: &Rgb32FImage,
     settings: &Settings,
@@ -234,8 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_patch_applies_between_clones_before_crop() {
-        let (source_dng, generated) = crate::generated_patch::fixture();
+    fn saved_patches_apply_between_clones_before_crop() {
         let scan = Rgb32FImage::from_fn(4, 1, |x, _| Rgb([x as f32 / 4.0; 3]));
         let mut settings = Settings::new(
             0.0,
@@ -257,21 +256,26 @@ mod tests {
                 opacity: 1.0,
             })
         };
-        settings.retouches = vec![
-            clone(0.0, 2.0),
-            RetouchOperation::Generated(generated),
-            clone(2.0, 1.0),
-        ];
-        // The generated patch overwrites the first clone and is the donor of
-        // the second. Its own destination lies outside the final crop.
-        let error = render(&scan, &settings, None).unwrap_err();
-        assert!(error.to_string().contains("source DNG"));
-        let after = render(&scan, &settings, Some(source_dng.path())).unwrap();
-        assert_eq!(after.get_pixel(1, 0).0, [255; 3]);
-        assert_eq!(after.get_pixel(0, 0), before.get_pixel(0, 0));
+        for (source_dng, patch) in [
+            crate::saved_patch::fixture(),
+            crate::saved_patch::geometry_fixture(),
+        ] {
+            settings.retouches = vec![
+                clone(0.0, 2.0),
+                RetouchOperation::Patch(patch),
+                clone(2.0, 1.0),
+            ];
+            // The patch overwrites the first clone and is the donor of the
+            // second. Its own destination lies outside the final crop.
+            let error = render(&scan, &settings, None).unwrap_err();
+            assert!(error.to_string().contains("source DNG"));
+            let after = render(&scan, &settings, Some(source_dng.path())).unwrap();
+            assert_eq!(after.get_pixel(1, 0).0, [255; 3]);
+            assert_eq!(after.get_pixel(0, 0), before.get_pixel(0, 0));
 
-        settings.retouches.swap(0, 1);
-        let reordered = render(&scan, &settings, Some(source_dng.path())).unwrap();
-        assert_eq!(reordered.get_pixel(1, 0).0, [0; 3]);
+            settings.retouches.swap(0, 1);
+            let reordered = render(&scan, &settings, Some(source_dng.path())).unwrap();
+            assert_eq!(reordered.get_pixel(1, 0).0, [0; 3]);
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! Decode generated retouch images from DNG BigTable data and composite
+//! Decode saved retouch images from DNG BigTable data and composite
 //! them in the original scanner's linear RGB space.
 
 use std::{io::Cursor, path::Path};
@@ -14,7 +14,8 @@ use rawler::{
 
 use crate::{
     color::srgb_decode,
-    settings::{GeneratedPatch, PatchGamma},
+    retouch::RasterMask,
+    settings::{PatchGamma, PatchMask, SavedPatch},
     tiff_xmp::{read_bigtable_blocks, validate_image_table_tiff},
 };
 
@@ -42,15 +43,15 @@ fn integers(ifd: &IFD, tag: u16) -> Result<Option<Vec<u32>>> {
     match &entry.value {
         Value::Short(values) => Ok(Some(values.iter().copied().map(u32::from).collect())),
         Value::Long(values) => Ok(Some(values.clone())),
-        _ => bail!("Invalid generated image TIFF tag {tag}"),
+        _ => bail!("Invalid saved patch image TIFF tag {tag}"),
     }
 }
 
 fn integer(ifd: &IFD, tag: u16, default: Option<u32>) -> Result<u32> {
     match integers(ifd, tag)? {
         Some(values) if values.len() == 1 => Ok(values[0]),
-        None => default.with_context(|| format!("Missing generated image TIFF tag {tag}")),
-        _ => bail!("Invalid generated image TIFF tag {tag}"),
+        None => default.with_context(|| format!("Missing saved patch image TIFF tag {tag}")),
+        _ => bail!("Invalid saved patch image TIFF tag {tag}"),
     }
 }
 
@@ -64,13 +65,13 @@ fn validate_layout(
     let (offset_tag, size_tag, count, decoded_pixels) = if ifd.has_entry(TILE_OFFSETS) {
         ensure!(
             !ifd.has_entry(STRIP_OFFSETS),
-            "Generated image cannot contain both tile and strip data"
+            "Saved patch image cannot contain both tile and strip data"
         );
         let tile_width = integer(ifd, TILE_WIDTH, None)?;
         let tile_height = integer(ifd, TILE_HEIGHT, None)?;
         ensure!(
             tile_width > 0 && tile_height > 0,
-            "Invalid generated image tile dimensions"
+            "Invalid saved patch image tile dimensions"
         );
         let columns = u64::from(width.div_ceil(tile_width));
         let rows = u64::from(height.div_ceil(tile_height));
@@ -79,11 +80,11 @@ fn validate_layout(
         let padded_height = rows * u64::from(tile_height);
         let padded_pixels = padded_width
             .checked_mul(padded_height)
-            .context("Generated image tile dimensions are too large")?;
+            .context("Saved patch image tile dimensions are too large")?;
         (TILE_OFFSETS, TILE_BYTE_COUNTS, count, padded_pixels)
     } else {
         let rows = integer(ifd, ROWS_PER_STRIP, Some(height))?;
-        ensure!(rows > 0, "Invalid generated image strip dimensions");
+        ensure!(rows > 0, "Invalid saved patch image strip dimensions");
         (
             STRIP_OFFSETS,
             STRIP_BYTE_COUNTS,
@@ -100,19 +101,19 @@ fn validate_layout(
             && decoded_pixels
                 .checked_mul(u64::from(channels) * 2)
                 .is_some_and(|bytes| bytes <= isize::MAX as u64),
-        "Generated image tile dimensions are too large"
+        "Saved patch image tile dimensions are too large"
     );
-    let offsets = integers(ifd, offset_tag)?.context("Missing generated image data offsets")?;
-    let sizes = integers(ifd, size_tag)?.context("Missing generated image data byte counts")?;
+    let offsets = integers(ifd, offset_tag)?.context("Missing saved patch image data offsets")?;
+    let sizes = integers(ifd, size_tag)?.context("Missing saved patch image data byte counts")?;
     ensure!(
         offsets.len() as u64 == count && sizes.len() == offsets.len(),
-        "Mismatched generated image strip or tile count"
+        "Mismatched saved patch image strip or tile count"
     );
     ensure!(
         offsets.iter().zip(&sizes).all(|(&offset, &size)| {
             offset >= 8 && size > 0 && u64::from(offset) + u64::from(size) <= file_size as u64
         }),
-        "Generated image strip or tile data is outside its TIFF block"
+        "Saved patch image strip or tile data is outside its TIFF block"
     );
 
     // TIFF permits both SHORT and LONG. Rawler's storage reader expects LONG.
@@ -133,48 +134,48 @@ fn decode_image(
     // by a complete TIFF whose data offsets are relative to its own header.
     let tiff = bytes
         .strip_prefix(&[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-        .context("Unsupported generated image table type, version or origin")?;
-    validate_image_table_tiff(tiff).context("Invalid generated image TIFF")?;
+        .context("Unsupported saved patch image table type, version or origin")?;
+    validate_image_table_tiff(tiff).context("Invalid saved patch image TIFF")?;
     let mut ifd = IFD::new_root_with_correction(&mut Cursor::new(tiff), 0, 0, 0, 1, &[])
-        .context("Cannot read generated image TIFF directory")?;
+        .context("Cannot read saved patch image TIFF directory")?;
 
     ensure!(
         integer(&ifd, WIDTH, None)? == width && integer(&ifd, HEIGHT, None)? == height,
-        "Embedded generated image dimensions differ from its saved target"
+        "Embedded saved patch image dimensions differ from its saved target"
     );
     ensure!(
         integer(&ifd, SAMPLES, None)? == channels
             && integer(&ifd, PHOTOMETRIC, None)? == if channels == 3 { 2 } else { 1 }
             && integer(&ifd, PLANAR, Some(1))? == 1,
-        "Expected an interleaved generated RGB image or grayscale alpha mask"
+        "Expected an interleaved saved patch RGB image or grayscale alpha mask"
     );
-    let sample_bits = integers(&ifd, BITS)?.context("Missing generated image bit depth")?;
+    let sample_bits = integers(&ifd, BITS)?.context("Missing saved patch image bit depth")?;
     ensure!(
         sample_bits.len() == channels as usize && sample_bits.iter().all(|&b| b == bits),
-        "Unexpected generated image bit depth"
+        "Unexpected saved patch image bit depth"
     );
     let sample_format = integers(&ifd, SAMPLE_FORMAT)?.unwrap_or_else(|| vec![1]);
     ensure!(
         (sample_format.len() == 1 || sample_format.len() == channels as usize)
             && sample_format.iter().all(|&kind| kind == 1),
-        "Expected unsigned integer generated image samples"
+        "Expected unsigned integer saved patch image samples"
     );
     let compression = integer(&ifd, COMPRESSION, Some(1))?;
     ensure!(
         compression == 1 || compression == JPEG_XL,
-        "Unsupported generated image TIFF compression {compression}"
+        "Unsupported saved patch image TIFF compression {compression}"
     );
     ensure!(
         !ifd.has_entry(50712u16)
             && integer(&ifd, 50975, Some(1))? == 1
             && integer(&ifd, 52547, Some(1))? == 1,
-        "Unsupported generated image linearization or sample interleaving"
+        "Unsupported saved patch image linearization or sample interleaving"
     );
     validate_layout(&mut ifd, tiff.len(), width, height, channels)?;
     let expected_samples = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(channels as usize))
-        .context("Generated image dimensions are too large")?;
+        .context("Saved patch image dimensions are too large")?;
 
     let source = RawSource::new_from_slice(tiff);
     // Rawler's JPEG XL reader asserts bit depths and decoded line lengths.
@@ -182,55 +183,93 @@ fn decode_image(
     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         plain_image_from_ifd(&ifd, &source)
     }))
-    .map_err(|_| anyhow::anyhow!("Invalid generated image codec data"))?
-    .context("Cannot decode generated image samples")?;
+    .map_err(|_| anyhow::anyhow!("Invalid saved patch image codec data"))?
+    .context("Cannot decode saved patch image samples")?;
     let RawImageData::Integer(samples) = decoded else {
-        bail!("Expected integer generated image samples");
+        bail!("Expected integer saved patch image samples");
     };
     ensure!(
         samples.len() == expected_samples,
-        "Unexpected decoded generated image sample count"
+        "Unexpected decoded saved patch image sample count"
     );
     Ok(samples)
 }
 
-fn load_patch(path: &Path, patch: &GeneratedPatch) -> Result<(Vec<u16>, Vec<u16>)> {
+fn load_patch(path: &Path, patch: &SavedPatch) -> Result<(Vec<u16>, Option<Vec<u16>>)> {
     patch.validate()?;
     let [left, top, right, bottom] = patch.target;
     let dimensions = [right - left, bottom - top];
-    let data = read_bigtable_blocks(path, &[&patch.patch_digest, &patch.mask_digest])?;
-    let rgb = decode_image(&data[0], dimensions, 3, 16).context("Invalid generated RGB patch")?;
-    let mask = decode_image(&data[1], dimensions, 1, 8).context("Invalid generated alpha mask")?;
-    ensure!(
-        mask.iter().all(|&value| value <= 255),
-        "Invalid generated alpha mask samples"
-    );
+    let mut references = vec![patch.patch_digest.as_str()];
+    if let PatchMask::Embedded { digest } = &patch.mask {
+        references.push(digest.as_str());
+    }
+    let data = read_bigtable_blocks(path, &references)?;
+    let rgb = decode_image(&data[0], dimensions, 3, 16).context("Invalid saved RGB patch")?;
+    let mask = data
+        .get(1)
+        .map(|bytes| -> Result<_> {
+            let alpha =
+                decode_image(bytes, dimensions, 1, 8).context("Invalid saved patch alpha mask")?;
+            ensure!(
+                alpha.iter().all(|&value| value <= 255),
+                "Invalid saved patch alpha mask samples"
+            );
+            Ok(alpha)
+        })
+        .transpose()?;
     Ok((rgb, mask))
 }
 
 /// Check the referenced images before committing imported settings.
-pub(crate) fn validate_generated_patch(path: &Path, patch: &GeneratedPatch) -> Result<()> {
+pub(crate) fn validate_saved_patch(path: &Path, patch: &SavedPatch) -> Result<()> {
     load_patch(path, patch)?;
     Ok(())
 }
 
 /// Blend saved replacement pixels into the current uncropped scanner
 /// image. Later retouch operations can sample the completed result.
-pub(crate) fn apply_generated_patch(
+pub(crate) fn apply_saved_patch(
     scan: &mut Rgb32FImage,
     path: &Path,
-    patch: &GeneratedPatch,
+    patch: &SavedPatch,
 ) -> Result<()> {
     patch.validate()?;
-    let [left, top, right, bottom] = patch.target;
+    let [_, _, right, bottom] = patch.target;
     ensure!(
         right <= scan.width() && bottom <= scan.height(),
-        "Generated patch target extends beyond the scanner image"
+        "Saved patch target extends beyond the scanner image"
     );
     let (rgb, mask) = load_patch(path, patch)?;
+    match &patch.mask {
+        PatchMask::Embedded { .. } => blend_patch(
+            scan,
+            patch,
+            &rgb,
+            mask.context("Missing saved patch alpha mask")?
+                .into_iter()
+                .map(|alpha| f64::from(alpha) / 255.0),
+        ),
+        PatchMask::Geometry { geometry } => {
+            // A non-generative Remove patch already includes its feathered
+            // transition. The hard mask limits replacement to the brush or
+            // ellipse support without applying the feather a second time.
+            let mask = RasterMask::new(geometry, scan.width(), scan.height());
+            blend_patch(scan, patch, &rgb, mask.weights(patch.target, 0.0, 1.0));
+        }
+    }
+    Ok(())
+}
+
+fn blend_patch(
+    scan: &mut Rgb32FImage,
+    patch: &SavedPatch,
+    rgb: &[u16],
+    mask: impl IntoIterator<Item = f64>,
+) {
+    let [left, top, right, _] = patch.target;
     let width = (right - left) as usize;
     for (index, (encoded, alpha)) in rgb.chunks_exact(3).zip(mask).enumerate() {
-        let weight = f64::from(alpha) / 255.0 * patch.opacity;
+        let weight = alpha * patch.opacity;
         if weight == 0.0 {
             continue;
         }
@@ -249,24 +288,23 @@ pub(crate) fn apply_generated_patch(
                 (f64::from(pixel[channel]) * (1.0 - weight) + replacement * weight) as f32;
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
-fn fixture_with_samples(rgb: [u16; 3], alpha: u8) -> (tempfile::NamedTempFile, GeneratedPatch) {
+fn fixture_with_samples(rgb: [u16; 3], alpha: Option<u8>) -> (tempfile::NamedTempFile, SavedPatch) {
     let rgb = rgb
         .into_iter()
         .flat_map(u16::to_ne_bytes)
         .collect::<Vec<_>>();
-    fixture_with_image_data(&rgb, &[alpha], 1)
+    fixture_with_image_data(&rgb, alpha.as_ref().map(std::slice::from_ref), 1)
 }
 
 #[cfg(test)]
 fn fixture_with_image_data(
     rgb: &[u8],
-    alpha: &[u8],
+    alpha: Option<&[u8]>,
     compression: u16,
-) -> (tempfile::NamedTempFile, GeneratedPatch) {
+) -> (tempfile::NamedTempFile, SavedPatch) {
     use rawler::formats::tiff::writer::TiffWriter;
 
     fn image_block(data: &[u8], channels: u16, bits: u16, compression: u16) -> Vec<u8> {
@@ -293,11 +331,29 @@ fn fixture_with_image_data(
     }
 
     let patch = image_block(rgb, 3, 16, compression);
-    let mask = image_block(alpha, 1, 8, compression);
     let mut file = tempfile::NamedTempFile::new().unwrap();
     let mut writer = TiffWriter::new(file.as_file_mut()).unwrap();
     let patch_offset = writer.write_data(&patch).unwrap();
-    let mask_offset = writer.write_data(&mask).unwrap();
+    let mut digests = vec![0x12u8; 16];
+    let mut offsets = vec![patch_offset];
+    let mut sizes = vec![patch.len() as u32];
+    let mask = match alpha {
+        Some(alpha) => {
+            let mask = image_block(alpha, 1, 8, compression);
+            digests.extend([0x34u8; 16]);
+            offsets.push(writer.write_data(&mask).unwrap());
+            sizes.push(mask.len() as u32);
+            PatchMask::Embedded {
+                digest: "34".repeat(16),
+            }
+        }
+        None => PatchMask::Geometry {
+            geometry: crate::settings::RetouchMask::Ellipse {
+                destination: [0.625, 0.5],
+                radius: [0.1; 2],
+            },
+        },
+    };
     let scan_data = [0u8; 4 * 3 * 2];
     let scan_offset = writer.write_data(&scan_data).unwrap();
     let mut ifd = writer.new_directory();
@@ -311,18 +367,15 @@ fn fixture_with_image_data(
     ifd.add_value(ROWS_PER_STRIP, Value::Long(vec![1]));
     ifd.add_value(STRIP_BYTE_COUNTS, Value::Long(vec![scan_data.len() as u32]));
     ifd.add_value(PLANAR, Value::Short(vec![1]));
-    ifd.add_value(52540u16, Value::Byte([[0x12u8; 16], [0x34u8; 16]].concat()));
-    ifd.add_value(52541u16, Value::Long(vec![patch_offset, mask_offset]));
-    ifd.add_value(
-        52542u16,
-        Value::Long(vec![patch.len() as u32, mask.len() as u32]),
-    );
+    ifd.add_value(52540u16, Value::Byte(digests));
+    ifd.add_value(52541u16, Value::Long(offsets));
+    ifd.add_value(52542u16, Value::Long(sizes));
     writer.build(ifd).unwrap();
     (
         file,
-        GeneratedPatch {
+        SavedPatch {
             patch_digest: "12".repeat(16),
-            mask_digest: "34".repeat(16),
+            mask,
             target: [2, 0, 3, 1],
             remap: [[0.0, 1.0]; 3],
             gamma: PatchGamma::Srgb,
@@ -332,8 +385,13 @@ fn fixture_with_image_data(
 }
 
 #[cfg(test)]
-pub(crate) fn fixture() -> (tempfile::NamedTempFile, GeneratedPatch) {
-    fixture_with_samples([65535; 3], 255)
+pub(crate) fn fixture() -> (tempfile::NamedTempFile, SavedPatch) {
+    fixture_with_samples([65535; 3], Some(255))
+}
+
+#[cfg(test)]
+pub(crate) fn geometry_fixture() -> (tempfile::NamedTempFile, SavedPatch) {
+    fixture_with_samples([65535; 3], None)
 }
 
 #[cfg(test)]
@@ -345,8 +403,8 @@ mod tests {
     fn original_bigtable_images_are_used_to_blend_only_the_patch_target() {
         let (file, patch) = fixture();
         let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
-        validate_generated_patch(file.path(), &patch).unwrap();
-        apply_generated_patch(&mut scan, file.path(), &patch).unwrap();
+        validate_saved_patch(file.path(), &patch).unwrap();
+        apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
         assert_eq!(*scan.get_pixel(2, 0), Rgb([1.0; 3]));
         for x in [0, 1, 3] {
             assert_eq!(*scan.get_pixel(x, 0), Rgb([0.25; 3]));
@@ -355,11 +413,11 @@ mod tests {
 
     #[test]
     fn linearizes_patch_rgb_before_remapping_and_alpha_blending() {
-        let (file, mut patch) = fixture_with_samples([32768, 16384, 65535], 128);
+        let (file, mut patch) = fixture_with_samples([32768, 16384, 65535], Some(128));
         patch.opacity = 0.5;
         patch.remap = [[0.2, 0.7], [0.1, 0.5], [0.0, 0.8]];
         let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
-        apply_generated_patch(&mut scan, file.path(), &patch).unwrap();
+        apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
         let alpha = 128.0 / 255.0 * 0.5;
         let expected = [
             0.2 + 0.5 * srgb_decode(32768.0 / 65535.0),
@@ -382,10 +440,48 @@ mod tests {
         let mask = [
             255, 10, 0, 16, 16, 20, 55, 2, 8, 0, 1, 0, 36, 0, 75, 24, 139, 21, 194, 73, 228, 0, 0,
         ];
-        let (file, patch) = fixture_with_image_data(&rgb, &mask, JPEG_XL as u16);
+        let (file, patch) = fixture_with_image_data(&rgb, Some(&mask), JPEG_XL as u16);
         let (decoded_rgb, decoded_mask) = load_patch(file.path(), &patch).unwrap();
         assert_eq!(decoded_rgb, [32768, 16384, 65535]);
-        assert_eq!(decoded_mask, [128]);
+        assert_eq!(decoded_mask.unwrap(), [128]);
+    }
+
+    #[test]
+    fn geometry_masks_apply_a_saved_patch_without_an_alpha_image() {
+        use crate::settings::RetouchMask;
+
+        let (file, mut patch) = geometry_fixture();
+        let original = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        patch.opacity = 0.5;
+        for geometry in [
+            RetouchMask::Ellipse {
+                destination: [0.625, 0.5],
+                radius: [0.1; 2],
+            },
+            RetouchMask::Brush {
+                dabs: vec![[0.6, 0.5], [0.65, 0.5]],
+                radius: 0.1,
+            },
+        ] {
+            patch.mask = PatchMask::Geometry { geometry };
+            assert!(load_patch(file.path(), &patch).unwrap().1.is_none());
+            let mut scan = original.clone();
+            apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
+            assert_eq!(*scan.get_pixel(2, 0), Rgb([0.625; 3]));
+            for x in [0, 1, 3] {
+                assert_eq!(scan.get_pixel(x, 0), original.get_pixel(x, 0));
+            }
+        }
+
+        patch.mask = PatchMask::Geometry {
+            geometry: RetouchMask::Ellipse {
+                destination: [0.375, 0.5],
+                radius: [0.1; 2],
+            },
+        };
+        let mut scan = original.clone();
+        apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
+        assert_eq!(scan, original);
     }
 
     #[test]
@@ -393,25 +489,27 @@ mod tests {
         let (file, patch) = fixture();
         let original = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
         for invalid in [
-            GeneratedPatch {
+            SavedPatch {
                 patch_digest: "00".repeat(16),
                 ..patch.clone()
             },
-            GeneratedPatch {
-                mask_digest: patch.patch_digest.clone(),
+            SavedPatch {
+                mask: PatchMask::Embedded {
+                    digest: patch.patch_digest.clone(),
+                },
                 ..patch.clone()
             },
-            GeneratedPatch {
+            SavedPatch {
                 target: [2, 0, 4, 1],
                 ..patch.clone()
             },
-            GeneratedPatch {
+            SavedPatch {
                 target: [4, 0, 5, 1],
                 ..patch.clone()
             },
         ] {
             let mut scan = original.clone();
-            assert!(apply_generated_patch(&mut scan, file.path(), &invalid).is_err());
+            assert!(apply_saved_patch(&mut scan, file.path(), &invalid).is_err());
             assert_eq!(scan, original);
         }
     }

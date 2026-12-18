@@ -750,33 +750,48 @@ mod tests {
     }
 
     #[test]
-    fn generated_migration_reuses_binary_data_and_is_atomic_on_missing_references() {
+    fn patch_migration_reuses_binary_data_and_is_atomic_on_missing_references() {
         use crate::{
-            generated_patch::fixture as generated_fixture, lightroom::migrate_lightroom_retouching,
-            settings::RetouchOperation, tiff_xmp::read_bigtable_blocks,
+            lightroom::migrate_lightroom_retouching,
+            saved_patch::fixture as patch_fixture,
+            settings::{PatchMask, RetouchMask, RetouchOperation, SavedPatch},
+            tiff_xmp::read_bigtable_blocks,
         };
 
-        let (file, patch) = generated_fixture();
+        let (file, patch) = patch_fixture();
         let path = file.path();
-        let references = [patch.patch_digest.as_str(), patch.mask_digest.as_str()];
+        let PatchMask::Embedded { digest } = &patch.mask else {
+            unreachable!()
+        };
+        let references = [patch.patch_digest.as_str(), digest.as_str()];
         let blocks = read_bigtable_blocks(path, &references).unwrap();
         let adobe = format!(
             r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:RetouchAreas><rdf:Seq>
             <rdf:li crs:SpotType="heal_patchmatch" crs:fill_method="firefly" crs:Opacity="1" crs:pm_patch="{}" crs:pm_patch_mask="{}" crs:pm_gamma_type="1" crs:pm_source_type="full" crs:pm_black_level="0" crs:pm_whole_image_left="0" crs:pm_whole_image_top="0" crs:pm_whole_image_right="4" crs:pm_whole_image_bottom="1" crs:pm_target_left="2" crs:pm_target_top="0" crs:pm_target_right="3" crs:pm_target_bottom="1" crs:pm_remap_info_0="0,1,0,1" crs:pm_remap_info_1="0,1,0,1" crs:pm_remap_info_2="0,1,0,1" crs:pm_mask_remap_info="0,1,0,1"/>
+            <rdf:li crs:SpotType="heal_patchmatch" crs:Opacity="1" crs:pm_patch="{}" crs:pm_gamma_type="1" crs:pm_source_type="full" crs:pm_black_level="0" crs:pm_whole_image_left="0" crs:pm_whole_image_top="0" crs:pm_whole_image_right="4" crs:pm_whole_image_bottom="1" crs:pm_target_left="2" crs:pm_target_top="0" crs:pm_target_right="3" crs:pm_target_bottom="1" crs:pm_remap_info_0="0,1,0,1" crs:pm_remap_info_1="0,1,0,1" crs:pm_remap_info_2="0,1,0,1"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.625" crs:Y="0.5" crs:SizeX="0.125" crs:SizeY="0.125" crs:CenterValue="1" crs:PerimeterValue="0" crs:Alpha="0"/></rdf:Seq></crs:Masks></rdf:li>
             </rdf:Seq></crs:RetouchAreas></rdf:Description>"#,
-            patch.patch_digest, patch.mask_digest
+            patch.patch_digest, digest, patch.patch_digest
         );
         let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
         write_packet(path, xmp.as_bytes()).unwrap();
         let raw_pixels = load_dng(path).unwrap();
         let mut expected = settings(1.0);
         write_settings(path, &expected, false).unwrap();
-        expected
-            .retouches
-            .push(RetouchOperation::Generated(patch.clone()));
+        expected.retouches = vec![
+            RetouchOperation::Patch(patch.clone()),
+            RetouchOperation::Patch(SavedPatch {
+                mask: PatchMask::Geometry {
+                    geometry: RetouchMask::Ellipse {
+                        destination: [0.625, 0.5],
+                        radius: [0.125, 0.125],
+                    },
+                },
+                ..patch.clone()
+            }),
+        ];
         let result = migrate_lightroom_retouching(path, false).unwrap();
         assert!(result.updated);
-        assert_eq!(result.imported_generated, 1);
+        assert_eq!(result.imported_patches, 2);
         assert_eq!(read_settings(path).unwrap(), expected);
         assert_eq!(load_dng(path).unwrap(), raw_pixels);
         assert_eq!(read_bigtable_blocks(path, &references).unwrap(), blocks);
