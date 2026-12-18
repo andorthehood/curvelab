@@ -11,7 +11,7 @@ use roxmltree::Node;
 use crate::{
     embedded::update_settings_from_xmp,
     saved_patch::validate_saved_patch,
-    scan::scanner_dimensions,
+    scan::decoded_dimensions,
     settings::{
         PatchGamma, PatchMask, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot, SavedPatch,
     },
@@ -54,8 +54,8 @@ pub fn migrate_lightroom_retouching(path: &Path, force: bool) -> Result<RetouchM
         );
         if let Some(canvas) = parsed.patch_canvas {
             ensure!(
-                scanner_dimensions(snapshot)? == canvas,
-                "Lightroom patch canvas does not match the decoded scanner dimensions"
+                decoded_dimensions(snapshot)? == canvas,
+                "Lightroom patch canvas does not match the decoded image dimensions"
             );
         }
         // Validate the existing binary tables before committing a reference to

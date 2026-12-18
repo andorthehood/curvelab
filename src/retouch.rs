@@ -217,7 +217,7 @@ pub(crate) fn apply_retouches(
     }
     ensure!(
         scan.width() > 0 && scan.height() > 0,
-        "Invalid scanner image dimensions"
+        "Invalid input image dimensions"
     );
     for (index, operation) in operations.iter().enumerate() {
         match operation {

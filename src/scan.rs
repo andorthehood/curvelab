@@ -1,4 +1,4 @@
-//! Decode stored scanner samples without camera color profiles or development edits.
+//! Decode stored linear DNG samples without camera color profiles or development edits.
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -116,12 +116,12 @@ fn largest_raw(root: &IFD) -> Result<IFD> {
 
 fn channels(ifd: &IFD, count: usize) -> Result<[usize; 3]> {
     let photometric = integer(ifd, PHOTOMETRIC);
-    // One scanner sample is an intensity. The RGB image representation
+    // One monochrome sample is an intensity. The RGB image representation
     // carries that same value in each channel without a color transform.
     if count == 1 && matches!(photometric, Some(LINEAR_RAW | BLACK_IS_ZERO)) {
         return Ok([0, 0, 0]);
     }
-    ensure!(count >= 3, "Expected monochrome or RGB scanner samples");
+    ensure!(count >= 3, "Expected monochrome or RGB DNG samples");
     if photometric == Some(RGB) {
         return Ok([0, 1, 2]);
     }
@@ -220,18 +220,15 @@ fn decode_samples(
         }
     }
     let decode = |ifd: &IFD| -> Result<Vec<u16>> {
-        match plain_image_from_ifd(ifd, source).context("Cannot decode scanner samples")? {
+        match plain_image_from_ifd(ifd, source).context("Cannot decode DNG samples")? {
             RawImageData::Integer(data) => Ok(data),
-            _ => bail!("Expected unsigned integer scanner samples"),
+            _ => bail!("Expected unsigned integer DNG samples"),
         }
     };
     match integer(raw, PLANAR).unwrap_or(1) {
         1 => {
             let data = decode(raw)?;
-            ensure!(
-                data.len() == pixels * count,
-                "Unexpected scanner sample count"
-            );
+            ensure!(data.len() == pixels * count, "Unexpected DNG sample count");
             Ok(data)
         }
         2 => {
@@ -260,7 +257,7 @@ fn decode_samples(
                     );
                 }
                 let data = decode(&plane)?;
-                ensure!(data.len() == pixels, "Unexpected scanner plane size");
+                ensure!(data.len() == pixels, "Unexpected DNG plane size");
                 interleaved
                     .par_chunks_exact_mut(count)
                     .zip(data)
@@ -279,7 +276,7 @@ pub fn load_dng(path: &Path) -> Result<Rgb32FImage> {
 
 fn raw_directory(source: &RawSource) -> Result<IFD> {
     let root = IFD::new_root_with_correction(&mut source.reader(), 0, 0, 0, 0, &[SUB_IFDS])
-        .context("Cannot read scanner TIFF directories")?;
+        .context("Cannot read DNG TIFF directories")?;
     largest_raw(&root)
 }
 
@@ -296,12 +293,12 @@ fn active_area(raw: &IFD, width: u32, height: u32) -> Result<[u32; 4]> {
     Ok(area.try_into().unwrap())
 }
 
-/// Dimensions of the uncropped decoded scanner canvas, without decoding samples.
-pub(crate) fn scanner_dimensions(path: &Path) -> Result<[u32; 2]> {
+/// Dimensions of the uncropped decoded image canvas, without decoding samples.
+pub(crate) fn decoded_dimensions(path: &Path) -> Result<[u32; 2]> {
     let source = RawSource::new(path)?;
     let raw = raw_directory(&source)?;
-    let width = integer(&raw, WIDTH).context("Missing scanner width")?;
-    let height = integer(&raw, HEIGHT).context("Missing scanner height")?;
+    let width = integer(&raw, WIDTH).context("Missing DNG image width")?;
+    let height = integer(&raw, HEIGHT).context("Missing DNG image height")?;
     let [top, left, bottom, right] = active_area(&raw, width, height)?;
     Ok([right - left, bottom - top])
 }
@@ -310,15 +307,15 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
     let mut raw = raw_directory(source)?;
     ensure!(
         integer(&raw, PHOTOMETRIC) != Some(CFA),
-        "Camera mosaic DNGs require demosaicing; expected monochrome or RGB scanner data"
+        "Camera mosaic DNGs require demosaicing; expected linear RGB or monochrome data"
     );
-    let width = integer(&raw, WIDTH).context("Missing scanner width")?;
-    let height = integer(&raw, HEIGHT).context("Missing scanner height")?;
-    let count = integer(&raw, SAMPLES).context("Missing scanner sample count")? as usize;
-    let bits = integer(&raw, BITS).context("Missing scanner bit depth")?;
+    let width = integer(&raw, WIDTH).context("Missing DNG image width")?;
+    let height = integer(&raw, HEIGHT).context("Missing DNG image height")?;
+    let count = integer(&raw, SAMPLES).context("Missing DNG sample count")? as usize;
+    let bits = integer(&raw, BITS).context("Missing DNG sample bit depth")?;
     ensure!(
         (9..=16).contains(&bits),
-        "Expected high-bit-depth (9–16-bit) unsigned integer scanner samples"
+        "Expected high-bit-depth (9–16-bit) unsigned integer DNG samples"
     );
     ensure!(
         integers(&raw, BITS)?
@@ -332,14 +329,14 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
             .unwrap_or_else(|| vec![1])
             .iter()
             .all(|value| *value == 1),
-        "Expected unsigned integer scanner samples"
+        "Expected unsigned integer DNG samples"
     );
     let pixels = (width as usize)
         .checked_mul(height as usize)
-        .context("Scanner dimensions are too large")?;
+        .context("DNG image dimensions are too large")?;
     pixels
         .checked_mul(count)
-        .context("Scanner dimensions are too large")?;
+        .context("DNG image dimensions are too large")?;
     let channels = channels(&raw, count)?;
     let (black, white) = sample_levels(&raw, count, bits)?;
     let table = numbers(&raw, LINEARIZATION)?.filter(|values| !values.is_empty());
@@ -350,7 +347,7 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
     let output_samples = (out_width as usize)
         .checked_mul(out_height as usize)
         .and_then(|pixels| pixels.checked_mul(3))
-        .context("Scanner dimensions are too large")?;
+        .context("DNG image dimensions are too large")?;
     let mut output = vec![0.0f32; output_samples];
     output
         .par_chunks_exact_mut(out_width as usize * 3)

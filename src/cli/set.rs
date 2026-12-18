@@ -12,7 +12,7 @@ use curvelab::{
 
 #[derive(Args)]
 pub(super) struct SetArgs {
-    /// Scanner DNG to receive the settings.
+    /// Linear DNG to receive the settings.
     dng: PathBuf,
     /// Replace existing embedded CurveLab settings.
     #[arg(long)]
