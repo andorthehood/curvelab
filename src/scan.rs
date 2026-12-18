@@ -11,6 +11,7 @@ use rawler::{
 };
 use rayon::prelude::*;
 
+const BLACK_IS_ZERO: u32 = 1;
 const RGB: u32 = 2;
 const CFA: u32 = 32803;
 const LINEAR_RAW: u32 = 34892;
@@ -96,6 +97,7 @@ fn largest_raw(root: &IFD) -> Result<IFD> {
             let priority = match photometric {
                 LINEAR_RAW | CFA => 2,
                 RGB if integer(ifd, BITS)? > 8 => 1,
+                BLACK_IS_ZERO if integer(ifd, BITS)? > 8 && integer(ifd, SAMPLES)? == 1 => 1,
                 _ => return None,
             };
             let pixels = u64::from(integer(ifd, WIDTH).unwrap_or(0))
@@ -109,12 +111,18 @@ fn largest_raw(root: &IFD) -> Result<IFD> {
             raw.sub.clear();
             raw
         })
-        .context("No full-resolution RGB or LinearRaw image found in the DNG")
+        .context("No full-resolution RGB, monochrome or LinearRaw image found in the DNG")
 }
 
 fn channels(ifd: &IFD, count: usize) -> Result<[usize; 3]> {
-    ensure!(count >= 3, "Expected RGB scanner samples");
-    if integer(ifd, PHOTOMETRIC) == Some(RGB) {
+    let photometric = integer(ifd, PHOTOMETRIC);
+    // One scanner sample is an intensity. The RGB image representation
+    // carries that same value in each channel without a color transform.
+    if count == 1 && matches!(photometric, Some(LINEAR_RAW | BLACK_IS_ZERO)) {
+        return Ok([0, 0, 0]);
+    }
+    ensure!(count >= 3, "Expected monochrome or RGB scanner samples");
+    if photometric == Some(RGB) {
         return Ok([0, 1, 2]);
     }
     let extra = ifd
@@ -275,7 +283,7 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
     let mut raw = largest_raw(&root)?;
     ensure!(
         integer(&raw, PHOTOMETRIC) != Some(CFA),
-        "Camera mosaic DNGs require demosaicing; expected RGB scanner data"
+        "Camera mosaic DNGs require demosaicing; expected monochrome or RGB scanner data"
     );
     let width = integer(&raw, WIDTH).context("Missing scanner width")?;
     let height = integer(&raw, HEIGHT).context("Missing scanner height")?;
@@ -321,7 +329,11 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
     let data = decode_samples(&mut raw, source, count, pixels)?;
     let out_width = right - left;
     let out_height = bottom - top;
-    let mut output = vec![0.0f32; out_width as usize * out_height as usize * 3];
+    let output_samples = (out_width as usize)
+        .checked_mul(out_height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .context("Scanner dimensions are too large")?;
+    let mut output = vec![0.0f32; output_samples];
     output
         .par_chunks_exact_mut(out_width as usize * 3)
         .enumerate()
@@ -352,9 +364,7 @@ mod tests {
     use rawler::formats::tiff::writer::TiffWriter;
     use std::io::Cursor;
 
-    #[test]
-    fn decodes_scanner_pixels_without_development_metadata() {
-        let samples = [0u16, 3000, 65535, 32768, 42000, 100];
+    fn decode_fixture(samples: &[u16], count: u16, photometric: u32) -> Rgb32FImage {
         let mut bytes = Cursor::new(Vec::new());
         let mut writer = TiffWriter::new(&mut bytes).unwrap();
         let data = samples
@@ -363,25 +373,48 @@ mod tests {
             .collect::<Vec<_>>();
         let offset = writer.write_data(&data).unwrap();
         let mut ifd = writer.new_directory();
-        ifd.add_value(WIDTH, Value::Long(vec![2]));
+        ifd.add_value(
+            WIDTH,
+            Value::Long(vec![(samples.len() / usize::from(count)) as u32]),
+        );
         ifd.add_value(HEIGHT, Value::Long(vec![1]));
-        ifd.add_value(BITS, Value::Short(vec![16; 3]));
+        ifd.add_value(BITS, Value::Short(vec![16; usize::from(count)]));
         ifd.add_value(259u16, Value::Short(vec![1]));
-        ifd.add_value(PHOTOMETRIC, Value::Short(vec![LINEAR_RAW as u16]));
+        ifd.add_value(PHOTOMETRIC, Value::Short(vec![photometric as u16]));
         ifd.add_value(273u16, Value::Long(vec![offset]));
         ifd.add_value(274u16, Value::Short(vec![6])); // Ignore stored orientation.
-        ifd.add_value(SAMPLES, Value::Short(vec![3]));
+        ifd.add_value(SAMPLES, Value::Short(vec![count]));
         ifd.add_value(278u16, Value::Long(vec![1]));
         ifd.add_value(279u16, Value::Long(vec![data.len() as u32]));
         ifd.add_value(PLANAR, Value::Short(vec![1]));
         writer.build(ifd).unwrap();
 
         let source = RawSource::new_from_slice(bytes.get_ref());
-        let image = decode_source(&source).unwrap();
+        decode_source(&source).unwrap()
+    }
+
+    #[test]
+    fn decodes_scanner_pixels_without_development_metadata() {
+        let samples = [0u16, 3000, 65535, 32768, 42000, 100];
+        let image = decode_fixture(&samples, 3, LINEAR_RAW);
         assert_eq!(image.dimensions(), (2, 1));
         assert_eq!(
             image.as_raw(),
             &samples.map(|sample| sample as f32 / 65535.0)
         );
+    }
+
+    #[test]
+    fn decodes_monochrome_scans_without_development_metadata() {
+        let samples = [0u16, 12345, 65535];
+        for photometric in [LINEAR_RAW, BLACK_IS_ZERO] {
+            let image = decode_fixture(&samples, 1, photometric);
+            assert_eq!(image.dimensions(), (3, 1));
+            let expected: Vec<_> = samples
+                .iter()
+                .flat_map(|sample| [f32::from(*sample) / 65535.0; 3])
+                .collect();
+            assert_eq!(image.as_raw(), &expected);
+        }
     }
 }

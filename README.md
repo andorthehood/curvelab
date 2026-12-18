@@ -1,6 +1,6 @@
 # CurveLab
 
-A Rust CLI for recovering editable RGB curves from film scanner DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits independent curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped scan's native resolution. The library exposes the same pipeline for a future image editor.
+A Rust CLI for recovering editable color and monochrome curves from film scanner DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped scan's native resolution. The library exposes the same pipeline for a future image editor.
 
 ## Build
 
@@ -42,6 +42,8 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 
 Fitting samples a reduced-resolution version of the images. Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). At most six Bézier anchors per channel are saved by default. Change the limit using `--max-control-points` (0 retains all fitted points). `--quality` controls JPEG output quality (95 by default).
 
+A neutral monochrome scan and neutral reference use one fitted gray curve. Its output remains monochrome. Color scans and tinted references use three independent RGB curves.
+
 ### Crop and rotation
 
 The fitter uses image features to find the scan's rotation and crop. Geometry is relative to the stored scanner pixel orientation.
@@ -58,7 +60,7 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-The JSON holds exactly nine fields. Version 1 requires the interpolation method, display color space, geometry, working-space transform and three RGB curves. The display color space defines the space used for matching the reference and encoding the rendered image.
+The JSON holds exactly seven fields. Version 1 requires the interpolation method, display color space, geometry, working-space transform and a `curves` object with an explicit mode. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
@@ -77,19 +79,33 @@ The JSON holds exactly nine fields. Version 1 requires the interpolation method,
     "linear_threshold": 0.001953125,
     "linear_scale": 16.0
   },
-  "red": [[0, 1], [0.2, 0.45], [1, 0]],
-  "green": [[0, 1], [0.2, 0.6], [1, 0]],
-  "blue": [[0, 1], [0.2, 0.7], [1, 0]]
+  "curves": {
+    "mode": "rgb",
+    "red": [[0, 1], [0.2, 0.45], [1, 0]],
+    "green": [[0, 1], [0.2, 0.6], [1, 0]],
+    "blue": [[0, 1], [0.2, 0.7], [1, 0]]
+  }
+}
+```
+
+For monochrome settings, the `curves` object has this form:
+
+```json
+{
+  "mode": "monochrome",
+  "gray": [[0, 1], [0.2, 0.55], [1, 0]]
 }
 ```
 
 The matrix converts normalized linear scanner RGB (interpreted as linear sRGB) into linear ProPhoto RGB using D65-to-D50 Bradford adaptation. The gamma and linear toe parameters encode the curve coordinates. After the curves, the renderer reverses the working encoding, applies the inverse matrix, and encodes sRGB. Out-of-gamut RGB values are clipped to the valid range. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code).
 
+Monochrome mode uses the neutral gray axis of the same working-space transfer function. Its matrix must preserve neutral gray, and the renderer applies the single intensity curve to a neutral scanner image and produces equal sRGB channels.
+
 Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
 ## Limitations
 
-- Designed for 9–16-bit unsigned RGB and LinearRaw scanner DNGs in classic TIFF containers. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
+- Designed for 9–16-bit unsigned RGB and monochrome scanner DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
 - Global RGB curves approximate color transformations. Local edits or other adjustments in references can leave residual differences.
 

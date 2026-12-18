@@ -3,8 +3,9 @@
 mod optimize;
 mod simplify;
 
-use crate::color::{ColorTransform, PreparedTransform};
+use crate::color::{ColorTransform, PreparedTransform, is_monochrome};
 use crate::geometry::resize_pair;
+use crate::settings::CurveSet;
 use anyhow::{Result, ensure};
 use image::{ImageBuffer, Pixel, Rgb32FImage, RgbImage};
 use rayon::prelude::*;
@@ -14,7 +15,7 @@ const MAX_HISTOGRAM_SAMPLES: usize = 1_000_000;
 const MAX_PAIRED_EDGE: u32 = 850;
 
 type Point = [f64; 2];
-pub type Curves = [Vec<Point>; 3];
+type Curves = [Vec<Point>; 3];
 type Rgb = [f64; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -36,7 +37,7 @@ pub fn fit_curves(
     trim: f64,
     max_control_points: usize,
     method: FitMethod,
-) -> Result<Curves> {
+) -> Result<CurveSet> {
     ensure!(
         (2..=1024).contains(&points),
         "Fitting requires 2 to 1024 sample points"
@@ -55,9 +56,39 @@ pub fn fit_curves(
     );
 
     let working = ColorTransform::prophoto().prepare()?;
+    if is_monochrome(scan.as_raw()) && is_monochrome(reference.as_raw()) {
+        let (source, target) = match method {
+            FitMethod::Histogram => gray_histogram_samples(scan, reference, trim, &working),
+            FitMethod::Paired | FitMethod::Optimize => paired_samples(
+                scan,
+                reference,
+                trim,
+                |pixel| working.to_working_gray(f64::from(pixel[0])),
+                |pixel| working.reference_gray_to_working(f64::from(pixel[0]) / 255.0),
+            )?,
+        };
+        let mut gray = fit_channel(source, target, points, max_control_points, method)?;
+        if method == FitMethod::Optimize {
+            optimize::refine_gray(scan, reference, &mut gray, trim, &working)?;
+        }
+        return Ok(CurveSet::Monochrome { gray });
+    }
+
     let (source, target) = match method {
         FitMethod::Histogram => histogram_samples(scan, reference, trim, &working),
-        FitMethod::Paired | FitMethod::Optimize => paired_samples(scan, reference, trim, &working)?,
+        FitMethod::Paired | FitMethod::Optimize => paired_samples(
+            scan,
+            reference,
+            trim,
+            |p| working.to_working_rgb([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]),
+            |p| {
+                working.reference_to_working([
+                    f64::from(p[0]) / 255.0,
+                    f64::from(p[1]) / 255.0,
+                    f64::from(p[2]) / 255.0,
+                ])
+            },
+        )?,
     };
 
     let channels = (0..3_usize)
@@ -65,16 +96,7 @@ pub fn fit_curves(
         .map(|channel| {
             let source: Vec<_> = source.iter().map(|pixel| pixel[channel]).collect();
             let target: Vec<_> = target.iter().map(|pixel| pixel[channel]).collect();
-            let curve = if method == FitMethod::Histogram {
-                fit_histogram_channel(source, target, points)
-            } else {
-                fit_paired_channel(source, target, points)
-            };
-            if max_control_points == 0 {
-                Ok(curve)
-            } else {
-                simplify::simplify(&curve, max_control_points, method == FitMethod::Optimize)
-            }
+            fit_channel(source, target, points, max_control_points, method)
         })
         .collect::<Result<Vec<_>>>()?;
     let mut channels: Curves = channels.try_into().expect("Exactly three RGB channels");
@@ -82,7 +104,27 @@ pub fn fit_curves(
     if method == FitMethod::Optimize {
         optimize::refine(scan, reference, &mut channels, trim, &working)?;
     }
-    Ok(channels)
+    let [red, green, blue] = channels;
+    Ok(CurveSet::Rgb { red, green, blue })
+}
+
+fn fit_channel(
+    source: Vec<f64>,
+    target: Vec<f64>,
+    points: usize,
+    max_control_points: usize,
+    method: FitMethod,
+) -> Result<Vec<Point>> {
+    let curve = if method == FitMethod::Histogram {
+        fit_histogram_channel(source, target, points)
+    } else {
+        fit_paired_channel(source, target, points)
+    };
+    if max_control_points == 0 {
+        Ok(curve)
+    } else {
+        simplify::simplify(&curve, max_control_points, method == FitMethod::Optimize)
+    }
 }
 
 /// Crop fractional margins while avoiding a full-image copy for zero trim.
@@ -111,12 +153,12 @@ where
     }
 }
 
-fn sample_pixels<P: Pixel + Sync>(
+fn sample_pixels<P: Pixel + Sync, T: Send>(
     image: &ImageBuffer<P, Vec<P::Subpixel>>,
     trim: f64,
     limit: usize,
-    transform: impl Fn(P) -> Rgb + Sync,
-) -> Vec<Rgb>
+    transform: impl Fn(P) -> T + Sync,
+) -> Vec<T>
 where
     P::Subpixel: Sync,
 {
@@ -159,30 +201,40 @@ fn histogram_samples(
     (source, target)
 }
 
-fn paired_samples(
+fn gray_histogram_samples(
     scan: &Rgb32FImage,
     reference: &RgbImage,
     trim: f64,
     working: &PreparedTransform,
-) -> Result<(Vec<Rgb>, Vec<Rgb>)> {
+) -> (Vec<f64>, Vec<f64>) {
+    let source = sample_pixels(scan, trim, MAX_HISTOGRAM_SAMPLES, |pixel| {
+        working.to_working_gray(f64::from(pixel[0]))
+    });
+    let target = sample_pixels(reference, 0.0, MAX_HISTOGRAM_SAMPLES, |pixel| {
+        working.reference_gray_to_working(f64::from(f32::from(pixel[0]) / 255.0))
+    });
+    (source, target)
+}
+
+fn paired_samples<T: Send>(
+    scan: &Rgb32FImage,
+    reference: &RgbImage,
+    trim: f64,
+    source_transform: impl Fn(&[f32]) -> T + Send + Sync,
+    target_transform: impl Fn(&[u8]) -> T + Send + Sync,
+) -> Result<(Vec<T>, Vec<T>)> {
     let source = trim_edges(scan, trim);
     let target = trim_edges(reference, trim);
     let (source, target) = resize_pair(&source, &target, MAX_PAIRED_EDGE)?;
     let source = source
         .as_raw()
         .par_chunks_exact(3)
-        .map(|p| working.to_working_rgb([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]))
+        .map(source_transform)
         .collect();
     let target = target
         .as_raw()
         .par_chunks_exact(3)
-        .map(|p| {
-            working.reference_to_working([
-                f64::from(p[0]) / 255.0,
-                f64::from(p[1]) / 255.0,
-                f64::from(p[2]) / 255.0,
-            ])
-        })
+        .map(target_transform)
         .collect();
     Ok((source, target))
 }
@@ -319,6 +371,7 @@ fn fit_paired_channel(source: Vec<f64>, mut target: Vec<f64>, points: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb as Pixel;
 
     #[test]
     fn histogram_matches_reverse_percentiles() {
@@ -343,5 +396,41 @@ mod tests {
                 .windows(2)
                 .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1])
         );
+    }
+
+    #[test]
+    fn neutral_scan_and_reference_fit_one_curve_in_each_method() {
+        let scan = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
+        let transform = ColorTransform::prophoto().prepare().unwrap();
+        let reference = RgbImage::from_fn(8, 8, |x, y| {
+            let input = transform.to_working_gray(f64::from(scan.get_pixel(x, y)[0]));
+            Pixel([(transform.from_working_gray(1.0 - input) * 255.0).round() as u8; 3])
+        });
+        for method in [FitMethod::Histogram, FitMethod::Paired, FitMethod::Optimize] {
+            let curves = fit_curves(&scan, &reference, 65, 0.0, 6, method).unwrap();
+            let CurveSet::Monochrome { gray } = curves else {
+                panic!("Pure monochrome images should fit one intensity curve");
+            };
+            assert!((2..=6).contains(&gray.len()));
+            assert!(
+                gray.windows(2)
+                    .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1])
+            );
+        }
+    }
+
+    #[test]
+    fn tinted_reference_or_scan_retains_rgb_fitting() {
+        let gray_scan = Rgb32FImage::from_pixel(8, 8, Pixel([0.3; 3]));
+        let gray_reference = RgbImage::from_pixel(8, 8, Pixel([200; 3]));
+        let tinted_scan = Rgb32FImage::from_pixel(8, 8, Pixel([0.3, 0.4, 0.3]));
+        let tinted_reference = RgbImage::from_pixel(8, 8, Pixel([200, 190, 180]));
+        for (scan, reference) in [
+            (&gray_scan, &tinted_reference),
+            (&tinted_scan, &gray_reference),
+        ] {
+            let curves = fit_curves(scan, reference, 65, 0.0, 6, FitMethod::Paired).unwrap();
+            assert!(matches!(curves, CurveSet::Rgb { .. }));
+        }
     }
 }

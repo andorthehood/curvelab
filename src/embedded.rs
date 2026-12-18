@@ -429,7 +429,7 @@ pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{color::ColorTransform, scan::load_dng};
+    use crate::{color::ColorTransform, scan::load_dng, settings::CurveSet};
     use rawler::formats::tiff::{Value, writer::TiffWriter};
 
     fn fixture(path: &Path, xmp: Option<&[u8]>) {
@@ -465,7 +465,11 @@ mod tests {
             rotation,
             [0.0, 0.0, 1.0, 1.0],
             ColorTransform::prophoto(),
-            [anchors.clone(), anchors.clone(), anchors],
+            CurveSet::Rgb {
+                red: anchors.clone(),
+                green: anchors.clone(),
+                blue: anchors,
+            },
         )
     }
 

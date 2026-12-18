@@ -44,7 +44,7 @@ enum Command {
 
 #[derive(Args)]
 struct FitArgs {
-    /// Original RGB scanner DNG.
+    /// Original scanner DNG (RGB or monochrome).
     dng: PathBuf,
     /// Positive reference JPEG.
     reference: PathBuf,
@@ -75,7 +75,7 @@ struct FitArgs {
 
 #[derive(Args)]
 struct RenderArgs {
-    /// Original RGB scanner DNG.
+    /// Original scanner DNG (RGB or monochrome).
     dng: PathBuf,
     #[command(flatten)]
     options: OutputArgs,
@@ -83,7 +83,7 @@ struct RenderArgs {
 
 #[derive(Args)]
 struct SetArgs {
-    /// RGB scanner DNG to receive the settings.
+    /// Scanner DNG to receive the settings.
     dng: PathBuf,
     /// Replace existing embedded CurveLab settings.
     #[arg(long)]
