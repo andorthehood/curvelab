@@ -189,7 +189,7 @@ fn fit_image(args: FitArgs) -> Result<()> {
     } else {
         FitMethod::Paired
     });
-    let [red, green, blue] = fit_curves(
+    let curves = fit_curves(
         &scan,
         &reference,
         args.points,
@@ -197,14 +197,7 @@ fn fit_image(args: FitArgs) -> Result<()> {
         args.max_control_points,
         method,
     )?;
-    let settings = Settings {
-        rotation,
-        crop,
-        color_transform: ColorTransform::prophoto(),
-        red,
-        green,
-        blue,
-    };
+    let settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
     let image = render_curves(&scan, &settings)?;
     settings.write(&curves_path)?;
     save_jpeg(&output_path, &image, args.options.quality)?;

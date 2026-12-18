@@ -4,16 +4,23 @@ use anyhow::{Context, Result};
 use image::{Rgb32FImage, RgbImage};
 use rayon::prelude::*;
 
-use crate::{bezier::PreparedBezier, geometry::apply_geometry, settings::Settings};
+use crate::{
+    bezier::PreparedBezier,
+    geometry::apply_geometry,
+    settings::{CurveInterpolation, DisplayColorSpace, Settings},
+};
 
 /// Apply the color transform and Bézier curves to an already cropped scan.
 pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
+    settings.validate_format()?;
     let transform = settings.color_transform.prepare()?;
-    let curves = [
-        PreparedBezier::new(&settings.red)?,
-        PreparedBezier::new(&settings.green)?,
-        PreparedBezier::new(&settings.blue)?,
-    ];
+    let curves = match settings.curve_interpolation {
+        CurveInterpolation::PchipBezier => [
+            PreparedBezier::new(&settings.red)?,
+            PreparedBezier::new(&settings.green)?,
+            PreparedBezier::new(&settings.blue)?,
+        ],
+    };
     let mut output = vec![0u8; scan.as_raw().len()];
     scan.as_raw()
         .par_chunks_exact(3)
@@ -27,7 +34,9 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
             for (channel, curve) in working.iter_mut().zip(&curves) {
                 *channel = curve.evaluate(*channel);
             }
-            let display = transform.from_working_rgb(working);
+            let display = match settings.display_color_space {
+                DisplayColorSpace::Srgb => transform.from_working_rgb(working),
+            };
             for (channel, value) in pixel.iter_mut().zip(display) {
                 *channel = (value * 255.0).round_ties_even() as u8;
             }
@@ -55,14 +64,12 @@ mod tests {
             .collect();
         let scan = Rgb32FImage::from_raw(6, 4, pixels).unwrap();
         let points = vec![[0.0, 0.0], [1.0, 1.0]];
-        let settings = Settings {
-            rotation: 90.0,
-            crop: [0.25, 0.0, 0.75, 1.0],
-            color_transform: ColorTransform::prophoto(),
-            red: points.clone(),
-            green: points.clone(),
-            blue: points,
-        };
+        let settings = Settings::new(
+            90.0,
+            [0.25, 0.0, 0.75, 1.0],
+            ColorTransform::prophoto(),
+            [points.clone(), points.clone(), points],
+        );
         let rendered = render(&scan, &settings).unwrap();
         assert_eq!(rendered.dimensions(), (2, 6));
         for (x, y, actual) in rendered.enumerate_pixels() {

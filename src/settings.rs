@@ -2,14 +2,31 @@
 
 use std::{fs, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{bezier::PreparedBezier, color::ColorTransform, geometry::validate_geometry};
 
+pub const SETTINGS_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveInterpolation {
+    PchipBezier,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayColorSpace {
+    Srgb,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    pub version: u32,
+    pub curve_interpolation: CurveInterpolation,
+    pub display_color_space: DisplayColorSpace,
     pub rotation: f64,
     pub crop: [f64; 4],
     pub color_transform: ColorTransform,
@@ -19,11 +36,40 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn new(
+        rotation: f64,
+        crop: [f64; 4],
+        color_transform: ColorTransform,
+        [red, green, blue]: [Vec<[f64; 2]>; 3],
+    ) -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            curve_interpolation: CurveInterpolation::PchipBezier,
+            display_color_space: DisplayColorSpace::Srgb,
+            rotation,
+            crop,
+            color_transform,
+            red,
+            green,
+            blue,
+        }
+    }
+
     pub fn curves(&self) -> [&[[f64; 2]]; 3] {
         [&self.red, &self.green, &self.blue]
     }
 
+    pub(crate) fn validate_format(&self) -> Result<()> {
+        ensure!(
+            self.version == SETTINGS_VERSION,
+            "Unsupported curve file version {}; expected {SETTINGS_VERSION}",
+            self.version
+        );
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.validate_format()?;
         validate_geometry(self.rotation, self.crop)?;
         self.color_transform.prepare()?;
         for (name, points) in ["red", "green", "blue"].into_iter().zip(self.curves()) {
@@ -53,7 +99,7 @@ impl Settings {
 }
 
 /// Keep individual anchors and matrix rows on one line. The serialized
-/// settings consist of fixed field names, numbers and numeric arrays only.
+/// settings consist of fixed field names, enum strings, numbers and numeric arrays.
 fn compact_coordinate_arrays(mut remaining: &str) -> String {
     let mut result = String::with_capacity(remaining.len());
     while let Some(open) = remaining.find('[') {
@@ -78,14 +124,12 @@ mod tests {
 
     fn identity_settings() -> Settings {
         let points = vec![[0.0, 0.0], [1.0, 1.0]];
-        Settings {
-            rotation: 0.0,
-            crop: [0.0, 0.0, 1.0, 1.0],
-            color_transform: ColorTransform::prophoto(),
-            red: points.clone(),
-            green: points.clone(),
-            blue: points,
-        }
+        Settings::new(
+            0.0,
+            [0.0, 0.0, 1.0, 1.0],
+            ColorTransform::prophoto(),
+            [points.clone(), points.clone(), points],
+        )
     }
 
     #[test]
@@ -102,18 +146,43 @@ mod tests {
                     && line.ends_with("],"))
         );
         let decoded: Settings = serde_json::from_str(&json).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["curve_interpolation"], "pchip_bezier");
+        assert_eq!(value["display_color_space"], "srgb");
         decoded.validate().unwrap();
         assert_eq!(decoded, settings);
     }
 
     #[test]
     fn rejects_legacy_or_incomplete_settings() {
-        let mut value = serde_json::to_value(identity_settings()).unwrap();
-        value["interpolation"] = serde_json::json!("linear");
-        assert!(serde_json::from_value::<Settings>(value.clone()).is_err());
-        let object = value.as_object_mut().unwrap();
-        object.remove("interpolation");
-        object.remove("color_transform");
-        assert!(serde_json::from_value::<Settings>(value).is_err());
+        let settings = serde_json::to_value(identity_settings()).unwrap();
+        let mut unknown = settings.clone();
+        unknown["interpolation"] = serde_json::json!("linear");
+        assert!(serde_json::from_value::<Settings>(unknown).is_err());
+        for field in [
+            "version",
+            "curve_interpolation",
+            "display_color_space",
+            "color_transform",
+        ] {
+            let mut incomplete = settings.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Settings>(incomplete).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_format_choices() {
+        let settings = identity_settings();
+        let mut version = settings.clone();
+        version.version = 2;
+        assert!(version.validate().is_err());
+        let mut unknown = serde_json::to_value(settings).unwrap();
+        unknown["curve_interpolation"] = serde_json::json!("linear");
+        assert!(serde_json::from_value::<Settings>(unknown.clone()).is_err());
+        unknown["curve_interpolation"] = serde_json::json!("pchip_bezier");
+        unknown["display_color_space"] = serde_json::json!("display_p3");
+        assert!(serde_json::from_value::<Settings>(unknown).is_err());
     }
 }
