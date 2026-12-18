@@ -5,7 +5,7 @@ use image::{Rgb, Rgb32FImage, imageops};
 
 use crate::{
     heal::heal_patch,
-    settings::{RetouchMask, RetouchSpot},
+    settings::{RetouchMask, RetouchMode, RetouchSpot},
 };
 
 /// Sample within the image edges, interpolating between pixel centers.
@@ -60,13 +60,7 @@ fn bounds(center: [f64; 2], radii: [f64; 2], width: u32, height: u32) -> [u32; 4
     ]
 }
 
-#[derive(Clone, Copy)]
-enum RetouchKind {
-    Clone,
-    Heal,
-}
-
-fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, kind: RetouchKind) -> Result<()> {
+fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot) -> Result<()> {
     if operation.opacity == 0.0 {
         return Ok(());
     }
@@ -104,7 +98,7 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, kind: RetouchKind
     }
     // Healing also needs the untouched boundary and the translated donor
     // along that boundary. Include a one-pixel exterior ring where possible.
-    if matches!(kind, RetouchKind::Heal) {
+    if matches!(operation.mode, RetouchMode::Heal) {
         left = left.saturating_sub(1);
         top = top.saturating_sub(1);
         right = right.saturating_add(1).min(width);
@@ -134,8 +128,8 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, kind: RetouchKind
     // Stage just this destination patch so donor samples are unaffected by
     // overlapping writes in the same operation. The next operation sees
     // the completed patch.
-    let patch = match kind {
-        RetouchKind::Clone => Rgb32FImage::from_fn(patch_width, patch_height, |x, y| {
+    let patch = match operation.mode {
+        RetouchMode::Clone => Rgb32FImage::from_fn(patch_width, patch_height, |x, y| {
             let original = *scan.get_pixel(x + left, y + top);
             let weight = alpha[index(x, y)];
             if weight == 0.0 {
@@ -150,7 +144,7 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, kind: RetouchKind
                 (f64::from(original[channel]) * (1.0 - weight) + donor[channel] * weight) as f32
             }))
         }),
-        RetouchKind::Heal => {
+        RetouchMode::Heal => {
             let original =
                 imageops::crop_imm(scan, left, top, patch_width, patch_height).to_image();
             let mut donors = Vec::with_capacity(alpha.len());
@@ -172,11 +166,12 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, kind: RetouchKind
     Ok(())
 }
 
-fn apply_spots(scan: &mut Rgb32FImage, spots: &[RetouchSpot], kind: RetouchKind) -> Result<()> {
+/// Apply retouch spots in list order to the original scanner canvas.
+pub(crate) fn apply_retouches(scan: &mut Rgb32FImage, spots: &[RetouchSpot]) -> Result<()> {
     for (index, spot) in spots.iter().enumerate() {
-        let label = match kind {
-            RetouchKind::Clone => "clone",
-            RetouchKind::Heal => "heal",
+        let label = match spot.mode {
+            RetouchMode::Clone => "clone",
+            RetouchMode::Heal => "heal",
         };
         spot.validate()
             .with_context(|| format!("Invalid {label} spot {}", index + 1))?;
@@ -186,19 +181,9 @@ fn apply_spots(scan: &mut Rgb32FImage, spots: &[RetouchSpot], kind: RetouchKind)
         "Invalid scanner image dimensions"
     );
     for spot in spots {
-        apply_spot(scan, spot, kind)?;
+        apply_spot(scan, spot)?;
     }
     Ok(())
-}
-
-/// Apply clone spots in list order to the original scanner canvas.
-pub(crate) fn apply_clones(scan: &mut Rgb32FImage, spots: &[RetouchSpot]) -> Result<()> {
-    apply_spots(scan, spots, RetouchKind::Clone)
-}
-
-/// Apply heal spots in list order to the cloned scanner canvas.
-pub(crate) fn apply_heals(scan: &mut Rgb32FImage, spots: &[RetouchSpot]) -> Result<()> {
-    apply_spots(scan, spots, RetouchKind::Heal)
 }
 
 #[cfg(test)]
@@ -221,6 +206,7 @@ mod tests {
     ) -> RetouchSpot {
         let (w, h) = scan.dimensions();
         RetouchSpot {
+            mode: RetouchMode::Clone,
             source: center(source[0], source[1], w, h),
             mask: RetouchMask::Ellipse {
                 destination: center(destination[0], destination[1], w, h),
@@ -236,7 +222,7 @@ mod tests {
         let mut scan = gradient(12, 8);
         let original = scan.clone();
         let clone = spot(&scan, [2.0, 3.0], [8.0, 3.0], 2.4);
-        apply_clones(&mut scan, &[clone]).unwrap();
+        apply_retouches(&mut scan, &[clone]).unwrap();
         assert_eq!(scan.get_pixel(8, 3), original.get_pixel(2, 3));
         assert_eq!(scan.get_pixel(8, 5), original.get_pixel(2, 5));
         assert_eq!(scan.get_pixel(8, 6), original.get_pixel(8, 6));
@@ -247,7 +233,7 @@ mod tests {
         let mut scan = gradient(10, 4);
         let mut clone = spot(&scan, [1.5, 2.0], [6.0, 2.0], 2.0);
         clone.opacity = 0.5;
-        apply_clones(&mut scan, &[clone]).unwrap();
+        apply_retouches(&mut scan, &[clone]).unwrap();
         assert!((scan.get_pixel(6, 2)[0] - 0.375).abs() < 1e-6);
     }
 
@@ -258,7 +244,7 @@ mod tests {
         let mut clone = spot(&scan, [4.0, 4.0], [10.0, 4.0], 4.0);
         clone.feather = 0.5;
         clone.opacity = 0.5;
-        apply_clones(&mut scan, &[clone]).unwrap();
+        apply_retouches(&mut scan, &[clone]).unwrap();
         let center_expected = (10.0 * 0.5 + 4.0 * 0.5) / 16.0;
         let rim_expected = (13.0 * 0.75 + 7.0 * 0.25) / 16.0;
         assert!((scan.get_pixel(10, 4)[0] - center_expected).abs() < 1e-6);
@@ -271,7 +257,7 @@ mod tests {
         let mut scan = gradient(8, 1);
         let first = spot(&scan, [2.0, 0.0], [3.0, 0.0], 2.0);
         let second = spot(&scan, [3.0, 0.0], [6.0, 0.0], 0.4);
-        apply_clones(&mut scan, &[first, second]).unwrap();
+        apply_retouches(&mut scan, &[first, second]).unwrap();
         let expected = [0, 0, 1, 2, 3, 4, 2, 7];
         for (x, expected) in expected.into_iter().enumerate() {
             assert_eq!(scan.get_pixel(x as u32, 0)[0], expected as f32 / 8.0);
@@ -283,7 +269,7 @@ mod tests {
         let mut scan = gradient(8, 4);
         let original = scan.clone();
         let clone = spot(&scan, [7.0, 0.0], [0.0, 0.0], 2.0);
-        apply_clones(&mut scan, &[clone]).unwrap();
+        apply_retouches(&mut scan, &[clone]).unwrap();
         assert_eq!(scan.get_pixel(0, 0), original.get_pixel(7, 0));
         assert_eq!(scan.get_pixel(1, 0), original.get_pixel(1, 0));
         assert_eq!(scan.get_pixel(0, 1), original.get_pixel(7, 1));
@@ -299,7 +285,7 @@ mod tests {
             unreachable!()
         };
         radius[0] = 0.0;
-        assert!(apply_clones(&mut scan, &[valid, invalid]).is_err());
+        assert!(apply_retouches(&mut scan, &[valid, invalid]).is_err());
         assert_eq!(scan, original);
     }
 
@@ -308,6 +294,7 @@ mod tests {
         let mut scan = gradient(12, 4);
         let original = scan.clone();
         let stroke = RetouchSpot {
+            mode: RetouchMode::Clone,
             source: center(1.0, 1.0, 12, 4),
             mask: RetouchMask::Brush {
                 dabs: vec![center(5.0, 1.0, 12, 4), center(7.0, 1.0, 12, 4)],
@@ -316,14 +303,48 @@ mod tests {
             feather: 0.0,
             opacity: 0.5,
         };
-        apply_clones(&mut scan, &[stroke]).unwrap();
+        apply_retouches(&mut scan, &[stroke]).unwrap();
         // Both dabs cover (6, 1), but it should be blended only once.
         assert!((scan.get_pixel(6, 1)[0] - 4.0 / 12.0).abs() < 1e-6);
         assert!((scan.get_pixel(7, 1)[0] - 5.0 / 12.0).abs() < 1e-6);
         assert_eq!(scan.get_pixel(9, 1), original.get_pixel(9, 1));
 
         let later = spot(&scan, [6.0, 1.0], [10.0, 1.0], 0.4);
-        apply_clones(&mut scan, &[later]).unwrap();
+        apply_retouches(&mut scan, &[later]).unwrap();
         assert_eq!(scan.get_pixel(10, 1), scan.get_pixel(6, 1));
+    }
+
+    #[test]
+    fn intersecting_heals_observe_intervening_clone_in_list_order() {
+        let original = Rgb32FImage::from_fn(24, 8, |x, y| {
+            let value = if x == 2 && y == 3 {
+                0.4
+            } else if x < 5 {
+                0.2
+            } else if x < 12 {
+                0.4
+            } else {
+                0.5
+            };
+            Rgb([value; 3])
+        });
+        let mut first_heal = spot(&original, [2.0, 3.0], [8.0, 3.0], 1.5);
+        first_heal.mode = RetouchMode::Heal;
+        let clone = spot(&original, [8.0, 3.0], [16.0, 3.0], 0.4);
+        let mut second_heal = spot(&original, [16.0, 3.0], [8.0, 3.0], 1.5);
+        second_heal.mode = RetouchMode::Heal;
+
+        let mut ordered = original.clone();
+        apply_retouches(
+            &mut ordered,
+            &[first_heal.clone(), clone.clone(), second_heal.clone()],
+        )
+        .unwrap();
+        let mut batched = original;
+        apply_retouches(&mut batched, &[clone, first_heal, second_heal]).unwrap();
+        // Both heals target the same region. The clone transfers texture
+        // from the first heal's result to the second heal's donor.
+        assert!((ordered.get_pixel(8, 3)[0] - 0.5).abs() < 1e-5);
+        assert!((batched.get_pixel(8, 3)[0] - 0.3).abs() < 1e-5);
     }
 }

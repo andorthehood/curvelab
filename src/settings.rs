@@ -32,6 +32,13 @@ pub enum CurveSet {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetouchMode {
+    Clone,
+    Heal,
+}
+
 /// Destination geometry in the uncropped, stored scanner pixel space.
 /// Radii are measured relative to the longest scanner image edge.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -52,6 +59,7 @@ pub enum RetouchMask {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetouchSpot {
+    pub mode: RetouchMode,
     /// Normalized source position corresponding to the ellipse center or first brush dab.
     pub source: [f64; 2],
     pub mask: RetouchMask,
@@ -128,8 +136,7 @@ pub struct Settings {
     pub crop: [f64; 4],
     pub color_transform: ColorTransform,
     pub curves: CurveSet,
-    pub clones: Vec<RetouchSpot>,
-    pub heals: Vec<RetouchSpot>,
+    pub retouches: Vec<RetouchSpot>,
 }
 
 impl Settings {
@@ -147,8 +154,7 @@ impl Settings {
             crop,
             color_transform,
             curves,
-            clones: Vec::new(),
-            heals: Vec::new(),
+            retouches: Vec::new(),
         }
     }
 
@@ -176,11 +182,9 @@ impl Settings {
                 PreparedBezier::new(gray).context("Invalid gray curve")?;
             }
         }
-        for (kind, spots) in [("clone", &self.clones), ("heal", &self.heals)] {
-            for (index, spot) in spots.iter().enumerate() {
-                spot.validate()
-                    .with_context(|| format!("Invalid {kind} spot {}", index + 1))?;
-            }
+        for (index, spot) in self.retouches.iter().enumerate() {
+            spot.validate()
+                .with_context(|| format!("Invalid retouch spot {}", index + 1))?;
         }
         Ok(())
     }
@@ -242,6 +246,7 @@ mod tests {
 
     fn clone_spot() -> RetouchSpot {
         RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [0.12345678901234567, 1.0],
             mask: RetouchMask::Ellipse {
                 destination: [0.0, 0.75],
@@ -254,6 +259,7 @@ mod tests {
 
     fn brush_heal() -> RetouchSpot {
         RetouchSpot {
+            mode: RetouchMode::Heal,
             source: [0.2, 0.3],
             mask: RetouchMask::Brush {
                 dabs: vec![[0.4, 0.5], [0.41, 0.51]],
@@ -284,23 +290,24 @@ mod tests {
         assert_eq!(value["curve_interpolation"], "pchip_bezier");
         assert_eq!(value["display_color_space"], "srgb");
         assert_eq!(value["curves"]["mode"], "rgb");
-        assert_eq!(value["clones"], serde_json::json!([]));
-        assert_eq!(value["heals"], serde_json::json!([]));
+        assert_eq!(value["retouches"], serde_json::json!([]));
         assert_eq!(decoded, settings);
     }
 
     #[test]
-    fn clone_and_heal_spots_round_trip_with_compact_coordinates() {
+    fn ordered_clone_and_heal_spots_round_trip_with_compact_coordinates() {
         let mut settings = identity_settings();
-        settings.clones = vec![clone_spot()];
-        settings.heals = vec![brush_heal()];
+        settings.retouches = vec![brush_heal(), clone_spot(), brush_heal()];
         let json = settings.to_json().unwrap();
         assert!(json.contains("\"destination\": [0.0, 0.75]"));
         assert!(json.contains("\"radius\": [0.020158, 0.030375]"));
         assert!(json.contains("[0.41, 0.51]"));
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["heals"][0]["mask"]["shape"], "brush");
-        assert_eq!(value["clones"][0]["mask"]["shape"], "ellipse");
+        assert_eq!(value["retouches"][0]["mode"], "heal");
+        assert_eq!(value["retouches"][0]["mask"]["shape"], "brush");
+        assert_eq!(value["retouches"][1]["mode"], "clone");
+        assert_eq!(value["retouches"][1]["mask"]["shape"], "ellipse");
+        assert_eq!(value["retouches"][2]["mode"], "heal");
         assert_eq!(Settings::from_json(&json).unwrap(), settings);
     }
 
@@ -365,7 +372,7 @@ mod tests {
             },
         ] {
             let mut settings = identity_settings();
-            settings.heals = vec![spot.clone()];
+            settings.retouches = vec![spot.clone()];
             assert!(spot.validate().is_err());
             assert!(settings.validate().is_err());
             assert!(settings.to_json().is_err());
@@ -375,11 +382,11 @@ mod tests {
     #[test]
     fn retouches_require_every_field_and_reject_unknown_fields() {
         let mut settings = identity_settings();
-        settings.clones.push(clone_spot());
+        settings.retouches.push(clone_spot());
         let value = serde_json::to_value(settings).unwrap();
-        for field in ["source", "mask", "feather", "opacity"] {
+        for field in ["mode", "source", "mask", "feather", "opacity"] {
             let mut incomplete = value.clone();
-            incomplete["clones"][0]
+            incomplete["retouches"][0]
                 .as_object_mut()
                 .unwrap()
                 .remove(field);
@@ -387,17 +394,17 @@ mod tests {
         }
         for field in ["shape", "destination", "radius"] {
             let mut incomplete = value.clone();
-            incomplete["clones"][0]["mask"]
+            incomplete["retouches"][0]["mask"]
                 .as_object_mut()
                 .unwrap()
                 .remove(field);
             assert!(Settings::from_json(&incomplete.to_string()).is_err());
         }
         let mut unknown = value.clone();
-        unknown["clones"][0]["transform"] = serde_json::json!("unsupported");
+        unknown["retouches"][0]["transform"] = serde_json::json!("unsupported");
         assert!(Settings::from_json(&unknown.to_string()).is_err());
         let mut unknown = value.clone();
-        unknown["clones"][0]["mask"]["transform"] = serde_json::json!("unsupported");
+        unknown["retouches"][0]["mask"]["transform"] = serde_json::json!("unsupported");
         assert!(Settings::from_json(&unknown.to_string()).is_err());
     }
 
@@ -413,8 +420,7 @@ mod tests {
             "display_color_space",
             "color_transform",
             "curves",
-            "clones",
-            "heals",
+            "retouches",
         ] {
             let mut incomplete = settings.clone();
             incomplete.as_object_mut().unwrap().remove(field);

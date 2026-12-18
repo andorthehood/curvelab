@@ -37,13 +37,15 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 
 ### Lightroom retouching migration
 
-After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clone and heal spots from the DNG's embedded Adobe Camera Raw XMP. It updates the corresponding clone and heal lists in the current CurveLab settings and preserves the original Adobe metadata. Repeating an identical migration leaves the settings unchanged. A category without Lightroom spots preserves the corresponding CurveLab list. Use `--force` to replace different existing lists when Lightroom supplies spots for them.
+After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clone and heal spots from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata. Repeating an identical migration or migrating a photo without classical retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
 
-The current version 1 settings require `clones` and `heals` arrays. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates empty retouch lists, so rerun the migration after refitting a photo with Lightroom retouching.
+The current version 1 settings require a `retouches` array. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates an empty retouch list, so rerun the migration after refitting a photo with Lightroom retouching.
 
 The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Other operations, including generated removal patches, are reported and skipped. Unsupported classical retouch masks produce an error.
 
-The `render` command applies the clone list and then the heal list as separate stages on the decoded linear scanner pixels, before rotation, crop and tone curves. Each stage preserves the order of its saved spots. Cloning copies translated donor pixels with bilinear interpolation. Healing separately transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both stages blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
+The `render` command applies retouch spots in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones and heals: a later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
+
+Cloning copies translated donor pixels with bilinear interpolation. Healing transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both modes blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
 
 ### Curve fitting
 
@@ -77,7 +79,7 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and separate `clones` and `heals` arrays. The display color space defines the space used for matching the reference and encoding the rendered image.
+Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and an ordered `retouches` array. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
@@ -102,8 +104,7 @@ Version 1 requires the interpolation method, display color space, geometry, work
     "green": [[0, 1], [0.2, 0.6], [1, 0]],
     "blue": [[0, 1], [0.2, 0.7], [1, 0]]
   },
-  "clones": [],
-  "heals": []
+  "retouches": []
 }
 ```
 
@@ -122,10 +123,11 @@ Monochrome mode uses the neutral gray axis of the same working-space transfer fu
 
 Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
-The clone and heal arrays are empty for an unretouched fit. Both use the same donor and mask geometry. An elliptical spot has this structure:
+The retouch array is empty for an unretouched fit. Each spot specifies its mode, `clone` or `heal`, and the donor and mask geometry. An elliptical clone has this structure:
 
 ```json
 {
+  "mode": "clone",
   "source": [0.75, 0.37],
   "mask": {
     "shape": "ellipse",
@@ -143,6 +145,7 @@ A brush mask stores its drawn dabs in order as normalized positions and one radi
 
 ```json
 {
+  "mode": "heal",
   "source": [0.26, 0.56],
   "mask": {
     "shape": "brush",
@@ -154,13 +157,13 @@ A brush mask stores its drawn dabs in order as normalized positions and one radi
 }
 ```
 
-The source coordinate corresponds to the ellipse center or the brush's first dab. The brush mask is the union of its feathered dabs. The healing stage uses CurveLab's harmonic approximation of classical healing; matching Adobe's proprietary implementation pixel for pixel is outside the stored metadata.
+The source coordinate corresponds to the ellipse center or the brush's first dab. The brush mask is the union of its feathered dabs. Healing uses CurveLab's harmonic approximation of classical healing; matching Adobe's proprietary implementation pixel for pixel is outside the stored metadata.
 
 ## Limitations
 
 - Designed for 9–16-bit unsigned RGB and monochrome scanner DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
-- Global RGB curves approximate color transformations. Classical clones and heals are supported separately. Generated removal patches and other adjustments in references can leave residual differences.
+- Global RGB curves approximate color transformations. Classical clones and heals are supported in the ordered retouch list. Generated removal patches and other adjustments in references can leave residual differences.
 
 ## Tests
 

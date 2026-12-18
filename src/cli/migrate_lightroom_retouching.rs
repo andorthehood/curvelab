@@ -8,7 +8,7 @@ use curvelab::lightroom::migrate_lightroom_retouching;
 pub(super) struct MigrateLightroomRetouchingArgs {
     /// DNG containing Lightroom retouch metadata and CurveLab settings.
     dng: PathBuf,
-    /// Replace existing clone or heal lists if they differ.
+    /// Replace the existing retouch list if it differs.
     #[arg(long)]
     force: bool,
 }

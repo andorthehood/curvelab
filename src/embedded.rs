@@ -569,7 +569,7 @@ mod tests {
     fn migrates_clones_atomically_and_preserves_other_settings_and_adobe_xmp() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchSpot},
+            settings::{RetouchMask, RetouchMode, RetouchSpot},
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -583,17 +583,9 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
 
         let mut expected = settings(1.0);
-        expected.heals.push(RetouchSpot {
-            source: [0.6, 0.1],
-            mask: RetouchMask::Ellipse {
-                destination: [0.2, 0.1],
-                radius: [0.2; 2],
-            },
-            feather: 0.2,
-            opacity: 1.0,
-        });
         write_settings(&path, &expected, false).unwrap();
-        expected.clones.push(RetouchSpot {
+        expected.retouches.push(RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [0.75, 0.5],
             mask: RetouchMask::Ellipse {
                 destination: [0.25, 0.5],
@@ -614,7 +606,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), migrated);
 
         let mut manual = expected.clone();
-        manual.clones[0].mask = RetouchMask::Ellipse {
+        manual.retouches[0].mask = RetouchMask::Ellipse {
             destination: [0.25, 0.5],
             radius: [0.2; 2],
         };
@@ -632,14 +624,15 @@ mod tests {
     fn migration_without_lightroom_retouching_preserves_manual_spots_even_when_forced() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchSpot},
+            settings::{RetouchMask, RetouchMode, RetouchSpot},
         };
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
         fixture(&path, None);
         let mut expected = settings(1.0);
-        expected.clones.push(RetouchSpot {
+        expected.retouches.push(RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [0.75, 0.5],
             mask: RetouchMask::Ellipse {
                 destination: [0.25, 0.5],
@@ -648,7 +641,10 @@ mod tests {
             feather: 0.0,
             opacity: 1.0,
         });
-        expected.heals.push(expected.clones[0].clone());
+        expected.retouches.push(RetouchSpot {
+            mode: RetouchMode::Heal,
+            ..expected.retouches[0].clone()
+        });
         write_settings(&path, &expected, false).unwrap();
         let before = fs::read(&path).unwrap();
         let result = migrate_lightroom_retouching(&path, true).unwrap();
@@ -659,10 +655,10 @@ mod tests {
     }
 
     #[test]
-    fn migrates_mixed_retouching_into_ordered_lists_and_replaces_atomically() {
+    fn migrates_mixed_retouching_in_source_order_and_replaces_atomically() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchSpot},
+            settings::{RetouchMask, RetouchMode, RetouchSpot},
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -681,9 +677,10 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
 
         let mut expected = settings(1.0);
-        // A differing manual heal is already present. The clone list must
-        // not be updated until both replacement decisions have succeeded.
+        // A differing manual heal is already present. The existing list
+        // must not change until the replacement decision has succeeded.
         let manual_heal = RetouchSpot {
+            mode: RetouchMode::Heal,
             source: [0.75, 0.5],
             mask: RetouchMask::Ellipse {
                 destination: [0.25, 0.5],
@@ -692,13 +689,14 @@ mod tests {
             feather: 0.0,
             opacity: 1.0,
         };
-        expected.heals.push(manual_heal);
+        expected.retouches.push(manual_heal);
         write_settings(&path, &expected, false).unwrap();
         let before = fs::read(&path).unwrap();
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
-        expected.heals = vec![
+        expected.retouches = vec![
             RetouchSpot {
+                mode: RetouchMode::Heal,
                 source: [0.75, 0.5],
                 mask: RetouchMask::Brush {
                     dabs: vec![[0.25, 0.5], [0.35, 0.5]],
@@ -708,6 +706,17 @@ mod tests {
                 opacity: 1.0,
             },
             RetouchSpot {
+                mode: RetouchMode::Clone,
+                source: [0.75, 0.6],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.25, 0.6],
+                    radius: [0.1; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            },
+            RetouchSpot {
+                mode: RetouchMode::Heal,
                 source: [0.7, 0.3],
                 mask: RetouchMask::Ellipse {
                     destination: [0.2, 0.3],
@@ -717,15 +726,6 @@ mod tests {
                 opacity: 1.0,
             },
         ];
-        expected.clones = vec![RetouchSpot {
-            source: [0.75, 0.6],
-            mask: RetouchMask::Ellipse {
-                destination: [0.25, 0.6],
-                radius: [0.1; 2],
-            },
-            feather: 0.0,
-            opacity: 1.0,
-        }];
 
         let result = migrate_lightroom_retouching(&path, true).unwrap();
         assert!(result.updated);
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), migrated);
 
         let mut manual = expected.clone();
-        manual.clones[0].source = [0.8, 0.6];
+        manual.retouches.swap(0, 1);
         write_settings(&path, &manual, true).unwrap();
         let unchanged = fs::read(&path).unwrap();
         assert!(migrate_lightroom_retouching(&path, false).is_err());
