@@ -217,8 +217,11 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
     let packet = read_packet(path)?.context("DNG does not contain CurveLab settings")?;
     let (_, xml) = Encoding::decode(&packet)?;
     let doc = parse_xml(&xml)?;
-    let property =
-        find_property(rdf_root(&doc)?)?.context("DNG does not contain CurveLab settings")?;
+    settings_from_rdf(rdf_root(&doc)?)
+}
+
+fn settings_from_rdf(rdf: Node<'_, '_>) -> Result<Settings> {
+    let property = find_property(rdf)?.context("DNG does not contain CurveLab settings")?;
     let value = property
         .value
         .context("CurveLab XMP Settings property must contain JSON text")?;
@@ -372,6 +375,39 @@ fn same_snapshot(before: &Metadata, after: &Metadata) -> Result<bool> {
 /// and atomically replace the original only after a complete successful write.
 pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result<()> {
     let json = settings.to_json()?;
+    rewrite_settings_packet(path, |packet| {
+        let updated = update_packet(packet, &json, replace)?;
+        Ok(Some((updated, settings.clone())))
+    })?;
+    Ok(())
+}
+
+/// Edit existing settings using the Adobe metadata from the same locked DNG
+/// snapshot. Returning false from the callback leaves the original intact.
+pub(crate) fn update_settings_from_xmp(
+    path: &Path,
+    edit: impl FnOnce(Node<'_, '_>, &mut Settings) -> Result<bool>,
+) -> Result<bool> {
+    rewrite_settings_packet(path, |packet| {
+        let packet = packet.context("DNG does not contain CurveLab settings; run fit first")?;
+        let (encoding, xml) = Encoding::decode(packet)?;
+        let doc = parse_xml(&xml)?;
+        let rdf = rdf_root(&doc)?;
+        let mut settings = settings_from_rdf(rdf)
+            .context("Migration requires current CurveLab settings; run fit first (use --force to replace older settings)")?;
+        if !edit(rdf, &mut settings)? {
+            return Ok(None);
+        }
+        let json = settings.to_json()?;
+        let updated = pad_packet(patch_xml(&xml, &json, true)?, encoding, packet.len())?;
+        Ok(Some((updated, settings)))
+    })
+}
+
+fn rewrite_settings_packet(
+    path: &Path,
+    prepare: impl FnOnce(Option<&[u8]>) -> Result<Option<(Vec<u8>, Settings)>>,
+) -> Result<bool> {
     let path = path.canonicalize().context("Could not resolve DNG path")?;
     let parent = path.parent().context("DNG has no parent directory")?;
     let source = OpenOptions::new()
@@ -401,10 +437,17 @@ pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result
     ensure!(count == before.len(), "DNG changed while being copied");
 
     let packet = read_packet(&temp_path)?;
-    let updated = update_packet(packet.as_deref(), &json, replace)?;
+    let Some((updated, settings)) = prepare(packet.as_deref())? else {
+        ensure!(
+            same_snapshot(&before, &source.metadata()?)?
+                && same_snapshot(&before, &fs::metadata(&path)?)?,
+            "DNG changed during update"
+        );
+        return Ok(false);
+    };
     write_packet(&temp_path, &updated)?;
     ensure!(
-        read_settings(&temp_path)? == *settings,
+        read_settings(&temp_path)? == settings,
         "Embedded settings failed verification"
     );
     let updated_file = OpenOptions::new().write(true).open(&temp_path)?;
@@ -423,7 +466,7 @@ pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result
     File::open(parent)?
         .sync_all()
         .context("DNG replaced, but its directory could not be synchronized")?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -520,6 +563,74 @@ mod tests {
         let old_description = r#"<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Original scanner"/>"#;
         assert!(text.contains(old_description));
         assert_eq!(fs::metadata(&path).unwrap().len() as usize, unchanged.len());
+    }
+
+    #[test]
+    fn migrates_clones_atomically_and_preserves_other_settings_and_adobe_xmp() {
+        use crate::{lightroom::migrate_clones, settings::CloneSpot};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scan.dng");
+        let adobe = r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:RetouchAreas><rdf:Seq><rdf:li crs:SpotType="heal"/><rdf:li><rdf:Description crs:SpotType="clone" crs:SourceX="0.75" crs:OffsetY="0.5" crs:Opacity="1" crs:Feather="0"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.25" crs:Y="0.5" crs:SizeX="0.1" crs:SizeY="0.1" crs:Alpha="0"/></rdf:Seq></crs:Masks></rdf:Description></rdf:li></rdf:Seq></crs:RetouchAreas></rdf:Description>"#;
+        let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
+        fixture(&path, Some(xmp.as_bytes()));
+        let raw_pixels = load_dng(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(migrate_clones(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut expected = settings(1.0);
+        write_settings(&path, &expected, false).unwrap();
+        expected.clones.push(CloneSpot {
+            source: [0.75, 0.5],
+            destination: [0.25, 0.5],
+            radius: [0.1; 2],
+            feather: 0.0,
+            opacity: 1.0,
+        });
+        let result = migrate_clones(&path, false).unwrap();
+        assert!(result.updated);
+        assert_eq!(result.imported, 1);
+        assert_eq!(result.skipped_non_clone, 1);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        assert_eq!(load_dng(&path).unwrap(), raw_pixels);
+        let migrated = fs::read(&path).unwrap();
+        assert!(!migrate_clones(&path, false).unwrap().updated);
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+
+        let mut manual = expected.clone();
+        manual.clones[0].radius = [0.2; 2];
+        write_settings(&path, &manual, true).unwrap();
+        let unchanged = fs::read(&path).unwrap();
+        assert!(migrate_clones(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), unchanged);
+        assert!(migrate_clones(&path, true).unwrap().updated);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        let (_, text) = Encoding::decode(&read_packet(&path).unwrap().unwrap()).unwrap();
+        assert!(text.contains(adobe));
+    }
+
+    #[test]
+    fn migration_without_lightroom_clones_preserves_manual_clones_even_when_forced() {
+        use crate::{lightroom::migrate_clones, settings::CloneSpot};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scan.dng");
+        fixture(&path, None);
+        let mut expected = settings(1.0);
+        expected.clones.push(CloneSpot {
+            source: [0.75, 0.5],
+            destination: [0.25, 0.5],
+            radius: [0.1; 2],
+            feather: 0.0,
+            opacity: 1.0,
+        });
+        write_settings(&path, &expected, false).unwrap();
+        let before = fs::read(&path).unwrap();
+        let result = migrate_clones(&path, true).unwrap();
+        assert_eq!(result.imported, 0);
+        assert!(!result.updated);
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
