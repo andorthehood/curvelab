@@ -53,10 +53,13 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 ## Curve file
 
-The JSON holds exactly six fields. The explicit `color_transform` keeps the file self-contained and compatible with the original Python CLI's ProPhoto outputs.
+The JSON holds exactly nine fields. Version 1 requires the interpolation method, display color space, geometry, working-space transform and three RGB curves. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
+  "version": 1,
+  "curve_interpolation": "pchip_bezier",
+  "display_color_space": "srgb",
   "rotation": 0.35,
   "crop": [0.04, 0.12, 0.90, 0.94],
   "color_transform": {
@@ -77,7 +80,7 @@ The JSON holds exactly six fields. The explicit `color_transform` keeps the file
 
 The matrix converts normalized linear scanner RGB (interpreted as linear sRGB) into linear ProPhoto RGB using D65-to-D50 Bradford adaptation. The gamma and linear toe parameters encode the curve coordinates. After the curves, the renderer reverses the working encoding, applies the inverse matrix, and encodes sRGB. Out-of-gamut RGB values are clipped to the valid range. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code).
 
-Each curve contains `[x, y]` anchors in the range 0–1 with strictly increasing x coordinates. The renderer computes shape-preserving cubic Bézier tangents and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision.
+Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
 
 ## Limitations
 
