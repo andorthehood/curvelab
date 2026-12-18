@@ -39,13 +39,28 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 
 After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
 
-The current version 1 settings require a `retouches` array. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates an empty retouch list, so rerun the migration after refitting a photo with Lightroom retouching.
+The current version 1 settings require `retouches` and `gradients` arrays. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates empty edit lists by default. Use `fit --force --preserve-edits` to refit with the current embedded edits.
 
 The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Remove tool patches reuse the selected replacement image stored in the DNG BigTable. Generated removals reference their stored alpha image, and non-generative removals use the stored brush or ellipse geometry. Unsupported operations are reported and skipped. Invalid retouch masks or missing referenced patch data produce an error.
 
 The `render` command applies retouch operations in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones, heals and removal patches. A later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
 
 Cloning copies translated donor pixels with bilinear interpolation. Healing transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both modes blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
+
+### Lightroom gradient migration
+
+Run `curvelab migrate-lightroom-gradients scan.dng` after fitting to import exposure-only linear and radial gradients from Lightroom's mask corrections. The command updates the gradient list, preserving other CurveLab settings, Adobe metadata and image data. Identical imports are a no-op, and replacing a different existing gradient list requires `--force`.
+
+For photos whose reference JPEG includes local edits, refit the global curves using the imported edits. This keeps local exposure changes from influencing the fitted global tone curves.
+
+```sh
+curvelab fit scan.dng reference.jpg --method optimize
+curvelab migrate-lightroom-retouching scan.dng
+curvelab migrate-lightroom-gradients scan.dng
+curvelab fit scan.dng reference.jpg --method optimize --force --preserve-edits
+```
+
+The refit uses the current CurveLab retouches and gradients on the uncropped linear scanner image, then the saved rotation and crop. Geometry can be overridden with the existing fitting options. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
 
 ### Curve fitting
 
@@ -79,7 +94,7 @@ Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and an ordered `retouches` array. The display color space defines the space used for matching the reference and encoding the rendered image.
+Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and `retouches` and `gradients` arrays. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
@@ -104,7 +119,8 @@ Version 1 requires the interpolation method, display color space, geometry, work
     "green": [[0, 1], [0.2, 0.6], [1, 0]],
     "blue": [[0, 1], [0.2, 0.7], [1, 0]]
   },
-  "retouches": []
+  "retouches": [],
+  "gradients": []
 }
 ```
 
@@ -192,6 +208,34 @@ Non-generative removals use the same `patch` mode with a geometric mask. The `ge
 The non-generative patch pixels already incorporate edge feathering. Tests against saved Lightroom JPEGs showed better results when applying the patch within the original geometric mask and applying opacity once. The geometric mask uses the union of brush dabs or the ellipse, with no additional feathering.
 
 The digests identify the selected RGB patch and any embedded alpha mask in the DNG BigTable. Target bounds use uncropped scanner pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear scanner value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the selected mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
+
+The `gradients` array stores individual exposure adjustments. A linear gradient describes the points at zero and full mask strength. A radial gradient describes the unrotated ellipse bounds, its rotation, feather fraction and whether the effect applies inside the ellipse. The coordinates refer to the uncropped scanner image's width and height and may extend outside the image.
+
+```json
+{
+  "mask": {
+    "shape": "linear",
+    "zero": [0.344717, 0.540372],
+    "full": [-0.077359, 0.537388]
+  },
+  "exposure_stops": 0.52
+}
+```
+
+```json
+{
+  "mask": {
+    "shape": "radial",
+    "bounds": [0.754019, 0.707479, 0.975715, 1.07545],
+    "rotation": 0.0,
+    "feather": 0.5,
+    "inside": true
+  },
+  "exposure_stops": 1.12
+}
+```
+
+The linear gradient uses a smoothstep transition between its zero and full points. The radial gradient uses a linear ramp across the feathered portion of its radius. For a mask weight `w` between 0 and 1, the renderer multiplies the linear scanner samples by `2^(exposure_stops × w)` after retouching and before geometry and tone curves. Positive exposure increases scanner values and can darken an inverted negative. This simple exposure model approximates Lightroom's local adjustments without depending on its development engine.
 
 ## Limitations
 

@@ -4,6 +4,7 @@ pub mod color;
 pub mod embedded;
 pub mod fitting;
 pub mod geometry;
+mod gradients;
 mod heal;
 pub mod jpeg;
 pub mod lightroom;

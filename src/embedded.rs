@@ -813,6 +813,65 @@ mod tests {
     }
 
     #[test]
+    fn gradient_migration_preserves_other_settings_and_adobe_metadata() {
+        use crate::{
+            lightroom::migrate_lightroom_gradients,
+            settings::{Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scan.dng");
+        let adobe = r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li crs:What="Correction" crs:CorrectionAmount="0.5" crs:LocalExposure2012="0.25"><crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Gradient" crs:ZeroX="0.8" crs:ZeroY="0.5" crs:FullX="-0.1" crs:FullY="0.5"/></rdf:Seq></crs:CorrectionMasks></rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections></rdf:Description>"#;
+        let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
+        fixture(&path, Some(xmp.as_bytes()));
+        let original = fs::read(&path).unwrap();
+        assert!(migrate_lightroom_gradients(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let raw_pixels = load_dng(&path).unwrap();
+        let mut expected = settings(1.0);
+        expected
+            .retouches
+            .push(RetouchOperation::Clone(RetouchSpot {
+                source: [0.75, 0.5],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.25, 0.5],
+                    radius: [0.1; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            }));
+        write_settings(&path, &expected, false).unwrap();
+        expected.gradients.push(Gradient {
+            mask: GradientMask::Linear {
+                zero: [0.8, 0.5],
+                full: [-0.1, 0.5],
+            },
+            exposure_stops: 0.5,
+        });
+        let result = migrate_lightroom_gradients(&path, false).unwrap();
+        assert!(result.updated);
+        assert_eq!(result.imported_linear, 1);
+        assert_eq!(result.imported_radial, 0);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        assert_eq!(load_dng(&path).unwrap(), raw_pixels);
+        let migrated = fs::read(&path).unwrap();
+        assert!(!migrate_lightroom_gradients(&path, false).unwrap().updated);
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+
+        let mut manual = expected.clone();
+        manual.gradients[0].exposure_stops = 0.8;
+        write_settings(&path, &manual, true).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(migrate_lightroom_gradients(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(migrate_lightroom_gradients(&path, true).unwrap().updated);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        let (_, text) = Encoding::decode(&read_packet(&path).unwrap().unwrap()).unwrap();
+        assert!(text.contains(adobe));
+    }
+
+    #[test]
     fn refuses_to_overwrite_unreadable_xmp() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
