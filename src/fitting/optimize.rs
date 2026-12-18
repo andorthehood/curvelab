@@ -247,12 +247,24 @@ fn refine_anchors<const N: usize>(
     transform: &PreparedTransform,
     score: impl Fn(&[Vec<f64>; N]) -> f64,
 ) -> Result<f64> {
-    for curve in curves.iter() {
+    let ascending: [bool; N] = std::array::from_fn(|channel| {
+        let curve = &curves[channel];
+        curve
+            .first()
+            .zip(curve.last())
+            .is_some_and(|(first, last)| first[1] < last[1])
+    });
+    for (curve, ascending) in curves.iter().zip(ascending) {
         ensure!(
-            curve
-                .windows(2)
-                .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1]),
-            "Curve refinement requires increasing x and nonincreasing y coordinates"
+            curve.windows(2).all(|p| {
+                p[0][0] < p[1][0]
+                    && if ascending {
+                        p[0][1] <= p[1][1]
+                    } else {
+                        p[0][1] >= p[1][1]
+                    }
+            }),
+            "Curve refinement requires increasing x and monotone y coordinates"
         );
     }
 
@@ -311,13 +323,14 @@ fn refine_anchors<const N: usize>(
                                 };
                                 (low, high)
                             } else {
-                                let low = if index + 1 < curve.len() {
-                                    curve[index + 1][1]
+                                let previous = index.checked_sub(1).map(|i| curve[i][1]);
+                                let next = curve.get(index + 1).map(|p| p[1]);
+                                let (low, high) = if ascending[channel] {
+                                    (previous, next)
                                 } else {
-                                    0.0
+                                    (next, previous)
                                 };
-                                let high = if index > 0 { curve[index - 1][1] } else { 1.0 };
-                                (low, high)
+                                (low.unwrap_or(0.0), high.unwrap_or(1.0))
                             };
                             let coordinate = curve[index][axis];
                             if low > high {
@@ -377,35 +390,50 @@ mod tests {
             ])
         });
         let transform = ColorTransform::prophoto().prepare().unwrap();
-        let target = RgbImage::from_fn(8, 8, |x, y| {
-            let working = transform.to_working_rgb(scan.get_pixel(x, y).0.map(f64::from));
-            let mapped = working.map(|value| 1.0 - value);
-            Pixel(
-                transform
-                    .from_working_rgb(mapped)
-                    .map(|value| (value * 255.0).round() as u8),
-            )
-        });
-        let mut curves: Curves = std::array::from_fn(|_| vec![[0.0, 0.9], [0.6, 0.1], [1.0, 0.0]]);
-        let (source, target_lab) = sample_rgb_pairs(&scan, &target, 0.0, &transform).unwrap();
-        let weights = hue_weights(&target_lab);
-        let error = |curves: &Curves| {
-            let mapped = std::array::from_fn(|channel| {
-                let values: Vec<_> = source.iter().map(|rgb| rgb[channel]).collect();
-                map_channel(&curves[channel], &values, &transform).unwrap()
+        for ascending in [[false; 3], [true; 3], [true, false, true]] {
+            let target = RgbImage::from_fn(8, 8, |x, y| {
+                let working = transform.to_working_rgb(scan.get_pixel(x, y).0.map(f64::from));
+                let mapped = std::array::from_fn(|channel| {
+                    if ascending[channel] {
+                        working[channel]
+                    } else {
+                        1.0 - working[channel]
+                    }
+                });
+                Pixel(
+                    transform
+                        .from_working_rgb(mapped)
+                        .map(|value| (value * 255.0).round() as u8),
+                )
             });
-            score(&mapped, &target_lab, &weights, &transform)
-        };
-        let initial_error = error(&curves);
-        refine(&scan, &target, &mut curves, 0.0, &transform).unwrap();
-        assert!(error(&curves) < initial_error);
-        for curve in curves {
-            assert_eq!(curve.len(), 3);
-            assert!(
-                curve
-                    .windows(2)
-                    .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1])
-            );
+            let mut curves: Curves = std::array::from_fn(|channel| {
+                if ascending[channel] {
+                    vec![[0.0, 0.1], [0.6, 0.9], [1.0, 1.0]]
+                } else {
+                    vec![[0.0, 0.9], [0.6, 0.1], [1.0, 0.0]]
+                }
+            });
+            let (source, target_lab) = sample_rgb_pairs(&scan, &target, 0.0, &transform).unwrap();
+            let weights = hue_weights(&target_lab);
+            let error = |curves: &Curves| {
+                let mapped = std::array::from_fn(|channel| {
+                    let values: Vec<_> = source.iter().map(|rgb| rgb[channel]).collect();
+                    map_channel(&curves[channel], &values, &transform).unwrap()
+                });
+                score(&mapped, &target_lab, &weights, &transform)
+            };
+            let initial_error = error(&curves);
+            refine(&scan, &target, &mut curves, 0.0, &transform).unwrap();
+            assert!(error(&curves) < initial_error);
+            for (curve, ascending) in curves.iter().zip(ascending) {
+                assert_eq!(curve.len(), 3);
+                assert!(curve.windows(2).all(|p| p[0][0] < p[1][0]
+                    && if ascending {
+                        p[0][1] <= p[1][1]
+                    } else {
+                        p[0][1] >= p[1][1]
+                    }));
+            }
         }
     }
 
@@ -413,31 +441,39 @@ mod tests {
     fn gray_refinement_improves_luminance_error() {
         let scan = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
         let transform = ColorTransform::prophoto().prepare().unwrap();
-        let target = RgbImage::from_fn(8, 8, |x, y| {
-            let working = transform.to_working_gray(f64::from(scan.get_pixel(x, y)[0]));
-            let output = (transform.from_working_gray(1.0 - working) * 255.0).round() as u8;
-            Pixel([output; 3])
-        });
-        let mut curve = vec![[0.0, 0.9], [0.6, 0.1], [1.0, 0.0]];
-        let (source, target_lightness) = sample_pairs(&scan, &target, 0.0, |input, output| {
-            (
-                transform.to_working_gray(f64::from(input[0])),
-                srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
-            )
-        })
-        .unwrap();
-        let error = |curve: &[Point]| {
-            let mapped = [map_channel(curve, &source, &transform).unwrap()];
-            gray_score(&mapped, &target_lightness)
-        };
-        let initial_error = error(&curve);
-        refine_gray(&scan, &target, &mut curve, 0.0, &transform).unwrap();
-        assert!(error(&curve) < initial_error);
-        assert_eq!(curve.len(), 3);
-        assert!(
-            curve
-                .windows(2)
-                .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1])
-        );
+        for ascending in [false, true] {
+            let target = RgbImage::from_fn(8, 8, |x, y| {
+                let working = transform.to_working_gray(f64::from(scan.get_pixel(x, y)[0]));
+                let mapped = if ascending { working } else { 1.0 - working };
+                let output = (transform.from_working_gray(mapped) * 255.0).round() as u8;
+                Pixel([output; 3])
+            });
+            let mut curve = if ascending {
+                vec![[0.0, 0.1], [0.6, 0.9], [1.0, 1.0]]
+            } else {
+                vec![[0.0, 0.9], [0.6, 0.1], [1.0, 0.0]]
+            };
+            let (source, target_lightness) = sample_pairs(&scan, &target, 0.0, |input, output| {
+                (
+                    transform.to_working_gray(f64::from(input[0])),
+                    srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
+                )
+            })
+            .unwrap();
+            let error = |curve: &[Point]| {
+                let mapped = [map_channel(curve, &source, &transform).unwrap()];
+                gray_score(&mapped, &target_lightness)
+            };
+            let initial_error = error(&curve);
+            refine_gray(&scan, &target, &mut curve, 0.0, &transform).unwrap();
+            assert!(error(&curve) < initial_error);
+            assert_eq!(curve.len(), 3);
+            assert!(curve.windows(2).all(|p| p[0][0] < p[1][0]
+                && if ascending {
+                    p[0][1] <= p[1][1]
+                } else {
+                    p[0][1] >= p[1][1]
+                }));
+        }
     }
 }

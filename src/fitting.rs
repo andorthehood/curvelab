@@ -1,4 +1,4 @@
-//! Fit compact ProPhoto RGB curves to scanner negatives and reference images.
+//! Fit compact ProPhoto RGB curves to aligned linear RGB and reference images.
 
 mod optimize;
 mod simplify;
@@ -12,7 +12,6 @@ use image::{ImageBuffer, Pixel, Rgb32FImage, RgbImage};
 use rayon::prelude::*;
 use std::{borrow::Cow, collections::BTreeMap};
 
-const MAX_HISTOGRAM_SAMPLES: usize = 1_000_000;
 const MAX_PAIRED_EDGE: u32 = 850;
 const PREVIEW_WIDTH: u32 = 800;
 const CALIBRATION_CONTROL_POINTS: usize = 6;
@@ -32,15 +31,13 @@ type Rgb = [f64; 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum FitMethod {
     Paired,
-    Histogram,
     Optimize,
 }
 
 /// Fit editable control points in the standard ProPhoto working space.
 ///
-/// The paired and optimize methods require scan and reference to have the
-/// same geometry. The scan must be normalized linear RGB and the reference
-/// must be display-encoded sRGB.
+/// The scan and reference must have the same geometry. The scan must be
+/// normalized linear RGB and the reference must be display-encoded sRGB.
 pub fn fit_curves(
     scan: &Rgb32FImage,
     reference: &RgbImage,
@@ -90,7 +87,7 @@ pub fn fit_curves_with_tolerance(
     );
 
     let working = ColorTransform::prophoto().prepare()?;
-    let dense = initial_curves(scan, reference, points, trim, method, &working)?;
+    let dense = initial_curves(scan, reference, points, trim, &working)?;
     let fit = |limit| finish_fit(scan, reference, &dense, trim, limit, method, &working);
 
     if max_control_points == Some(0) {
@@ -217,47 +214,40 @@ fn initial_curves(
     reference: &RgbImage,
     points: usize,
     trim: f64,
-    method: FitMethod,
     working: &PreparedTransform,
 ) -> Result<CurveSet> {
     if is_monochrome(scan.as_raw()) && is_monochrome(reference.as_raw()) {
-        let (source, target) = match method {
-            FitMethod::Histogram => gray_histogram_samples(scan, reference, trim, working),
-            FitMethod::Paired | FitMethod::Optimize => paired_samples(
-                scan,
-                reference,
-                trim,
-                |pixel| working.to_working_gray(f64::from(pixel[0])),
-                |pixel| working.reference_gray_to_working(f64::from(pixel[0]) / 255.0),
-            )?,
-        };
-        let gray = fit_channel(source, target, points, method);
-        return Ok(CurveSet::Monochrome { gray });
-    }
-
-    let (source, target) = match method {
-        FitMethod::Histogram => histogram_samples(scan, reference, trim, working),
-        FitMethod::Paired | FitMethod::Optimize => paired_samples(
+        let (source, target) = paired_samples(
             scan,
             reference,
             trim,
-            |p| working.to_working_rgb([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]),
-            |p| {
-                working.reference_to_working([
-                    f64::from(p[0]) / 255.0,
-                    f64::from(p[1]) / 255.0,
-                    f64::from(p[2]) / 255.0,
-                ])
-            },
-        )?,
-    };
+            |pixel| working.to_working_gray(f64::from(pixel[0])),
+            |pixel| working.reference_gray_to_working(f64::from(pixel[0]) / 255.0),
+        )?;
+        let gray = fit_paired_channel(source, target, points);
+        return Ok(CurveSet::Monochrome { gray });
+    }
+
+    let (source, target) = paired_samples(
+        scan,
+        reference,
+        trim,
+        |p| working.to_working_rgb([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]),
+        |p| {
+            working.reference_to_working([
+                f64::from(p[0]) / 255.0,
+                f64::from(p[1]) / 255.0,
+                f64::from(p[2]) / 255.0,
+            ])
+        },
+    )?;
 
     let channels = (0..3_usize)
         .into_par_iter()
         .map(|channel| {
             let source: Vec<_> = source.iter().map(|pixel| pixel[channel]).collect();
             let target: Vec<_> = target.iter().map(|pixel| pixel[channel]).collect();
-            fit_channel(source, target, points, method)
+            fit_paired_channel(source, target, points)
         })
         .collect::<Vec<_>>();
     let [red, green, blue]: Curves = channels.try_into().expect("Exactly three RGB channels");
@@ -315,14 +305,6 @@ fn finish_fit(
     Ok(FittedCurves { curves, score })
 }
 
-fn fit_channel(source: Vec<f64>, target: Vec<f64>, points: usize, method: FitMethod) -> Vec<Point> {
-    if method == FitMethod::Histogram {
-        fit_histogram_channel(source, target, points)
-    } else {
-        fit_paired_channel(source, target, points)
-    }
-}
-
 /// Crop fractional margins while avoiding a full-image copy for zero trim.
 fn trim_edges<P: Pixel + 'static>(
     image: &ImageBuffer<P, Vec<P::Subpixel>>,
@@ -347,69 +329,6 @@ where
             .to_image(),
         )
     }
-}
-
-fn sample_pixels<P: Pixel + Sync, T: Send>(
-    image: &ImageBuffer<P, Vec<P::Subpixel>>,
-    trim: f64,
-    limit: usize,
-    transform: impl Fn(P) -> T + Sync,
-) -> Vec<T>
-where
-    P::Subpixel: Sync,
-{
-    let left = (image.width() as f64 * trim) as u32;
-    let top = (image.height() as f64 * trim) as u32;
-    let width = (image.width() - 2 * left) as usize;
-    let height = (image.height() - 2 * top) as usize;
-    let count = width * height;
-    let samples = limit.min(count);
-    // Sample uniformly across the row-major pixel sequence, including both
-    // ends. Use integer arithmetic to avoid resampling the same coordinates.
-    (0..samples)
-        .into_par_iter()
-        .map(|sample| {
-            let index = if samples > 1 {
-                (sample as u128 * (count - 1) as u128 / (samples - 1) as u128) as usize
-            } else {
-                0
-            };
-            let (x, y) = (left + (index % width) as u32, top + (index / width) as u32);
-            transform(*image.get_pixel(x, y))
-        })
-        .collect()
-}
-
-fn histogram_samples(
-    scan: &Rgb32FImage,
-    reference: &RgbImage,
-    trim: f64,
-    working: &PreparedTransform,
-) -> (Vec<Rgb>, Vec<Rgb>) {
-    let source = sample_pixels(scan, trim, MAX_HISTOGRAM_SAMPLES, |pixel| {
-        working.to_working_rgb(pixel.0.map(f64::from))
-    });
-    let target = sample_pixels(reference, 0.0, MAX_HISTOGRAM_SAMPLES, |pixel| {
-        // The histogram sampler in the reference implementation normalizes
-        // an 8-bit image in single precision before the working conversion.
-        working.reference_to_working(pixel.0.map(|value| f64::from(f32::from(value) / 255.0)))
-    });
-    (source, target)
-}
-
-fn gray_histogram_samples(
-    scan: &Rgb32FImage,
-    reference: &RgbImage,
-    trim: f64,
-    working: &PreparedTransform,
-) -> (Vec<f64>, Vec<f64>) {
-    let source = sample_pixels(scan, trim, MAX_HISTOGRAM_SAMPLES, |pixel| {
-        working.to_working_gray(f64::from(pixel[0]))
-    });
-    let target = sample_pixels(reference, 0.0, MAX_HISTOGRAM_SAMPLES, |pixel| {
-        working.reference_gray_to_working(f64::from(f32::from(pixel[0]) / 255.0))
-    });
-    (source, target)
 }
 
 fn paired_samples<T: Send>(
@@ -480,39 +399,21 @@ fn constant_curve(value: f64) -> Vec<Point> {
     vec![[0.0, value], [1.0, value]]
 }
 
-fn fit_histogram_channel(mut source: Vec<f64>, mut target: Vec<f64>, points: usize) -> Vec<Point> {
-    sort_values(&mut source);
-    sort_values(&mut target);
-    if source.first() == source.last() {
-        return constant_curve(median_sorted(&target));
-    }
-
-    let knots: Vec<Point> = (0..points)
-        .map(|index| {
-            let q = index as f64 / (points - 1) as f64;
-            [quantile(&source, q), quantile(&target, 1.0 - q)]
-        })
-        .collect();
-    // Several percentiles can have an identical input intensity. Combine
-    // their outputs into a single anchor using the median.
-    let mut curve = Vec::new();
-    for group in knots.chunk_by(|a, b| a[0] == b[0]) {
-        let mut ys: Vec<_> = group.iter().map(|point| point[1]).collect();
-        curve.push([group[0][0], median(&mut ys)]);
-    }
-    if curve.len() == 1 {
-        return constant_curve(median_sorted(&target));
-    }
-    extend_endpoints(&mut curve);
-    curve
-}
-
-/// Pool adjacent weighted medians until the entire curve is descending.
-fn descending_medians(medians: &[f64], counts: &[usize]) -> Vec<f64> {
+/// Pool adjacent weighted medians until the entire curve is monotone.
+fn monotone_medians(medians: &[f64], counts: &[usize], ascending: bool) -> Vec<f64> {
+    let out_of_order = |left, right| {
+        if ascending {
+            left > right
+        } else {
+            left < right
+        }
+    };
     let mut blocks: Vec<(f64, usize, usize)> = Vec::new();
     for (&value, &count) in medians.iter().zip(counts) {
         blocks.push((value, count, 1));
-        while blocks.len() > 1 && blocks[blocks.len() - 2].0 < blocks[blocks.len() - 1].0 {
+        while blocks.len() > 1
+            && out_of_order(blocks[blocks.len() - 2].0, blocks[blocks.len() - 1].0)
+        {
             let right = blocks.pop().unwrap();
             let left = blocks.pop().unwrap();
             let count = left.1 + right.1;
@@ -524,6 +425,26 @@ fn descending_medians(medians: &[f64], counts: &[usize]) -> Vec<f64> {
         .into_iter()
         .flat_map(|(value, _, n)| std::iter::repeat_n(value, n))
         .collect()
+}
+
+/// Choose the monotone direction that best fits the corresponding pixels.
+/// Weight each bin by its sample count; retain descending curves on ties.
+fn best_monotone_medians(medians: &[f64], counts: &[usize]) -> Vec<f64> {
+    let ascending = monotone_medians(medians, counts, true);
+    let descending = monotone_medians(medians, counts, false);
+    let error = |fit: &[f64]| {
+        medians
+            .iter()
+            .zip(counts)
+            .zip(fit)
+            .map(|((&median, &count), &value)| (median - value).powi(2) * count as f64)
+            .sum::<f64>()
+    };
+    if error(&ascending) < error(&descending) {
+        ascending
+    } else {
+        descending
+    }
 }
 
 fn fit_paired_channel(source: Vec<f64>, mut target: Vec<f64>, points: usize) -> Vec<Point> {
@@ -554,7 +475,7 @@ fn fit_paired_channel(source: Vec<f64>, mut target: Vec<f64>, points: usize) -> 
             counts.push(bin.len());
         }
     }
-    let medians = descending_medians(&medians, &counts);
+    let medians = best_monotone_medians(&medians, &counts);
     let mut curve: Vec<Point> = occupied
         .into_iter()
         .zip(medians)
@@ -570,16 +491,7 @@ mod tests {
     use image::Rgb as Pixel;
 
     #[test]
-    fn histogram_matches_reverse_percentiles() {
-        let curve = fit_histogram_channel(vec![0.1, 0.2, 0.3], vec![0.2, 0.5, 0.8], 3);
-        assert_eq!(
-            curve,
-            [[0.0, 0.8], [0.1, 0.8], [0.2, 0.5], [0.3, 0.2], [1.0, 0.2]]
-        );
-    }
-
-    #[test]
-    fn constant_negative_gives_constant_output() {
+    fn constant_input_gives_constant_output() {
         let curve = fit_paired_channel(vec![0.2; 3], vec![0.7, 0.4, 0.3], 65);
         assert_eq!(curve, [[0.0, 0.4], [1.0, 0.4]]);
     }
@@ -591,6 +503,26 @@ mod tests {
             curve
                 .windows(2)
                 .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1])
+        );
+    }
+
+    #[test]
+    fn polarity_uses_weighted_binned_medians_despite_noisy_endpoints() {
+        let medians = [0.8, 0.1, 0.25, 0.72, 0.9, 0.2];
+        let counts = [1, 20, 20, 20, 20, 1];
+        let ascending = best_monotone_medians(&medians, &counts);
+        assert!(ascending[0] < ascending[5]);
+        assert!(ascending.windows(2).all(|p| p[0] <= p[1]));
+        let descending = best_monotone_medians(&medians.map(|y| 1.0 - y), &counts);
+        assert!(descending[0] > descending[5]);
+        assert!(descending.windows(2).all(|p| p[0] >= p[1]));
+    }
+
+    #[test]
+    fn equal_polarity_errors_prefer_descending_curve() {
+        assert_eq!(
+            best_monotone_medians(&[0.5, 0.0, 0.5], &[1; 3]),
+            [0.5, 0.25, 0.25]
         );
     }
 
@@ -665,24 +597,83 @@ mod tests {
         );
     }
 
+    fn assert_curve_direction(curve: &[Point], ascending: bool) {
+        assert!((2..=6).contains(&curve.len()));
+        let first = curve[0][1];
+        let last = curve[curve.len() - 1][1];
+        assert!(if ascending {
+            first < last
+        } else {
+            first > last
+        });
+        assert!(curve.windows(2).all(|p| {
+            p[0][0] < p[1][0]
+                && if ascending {
+                    p[0][1] <= p[1][1]
+                } else {
+                    p[0][1] >= p[1][1]
+                }
+        }));
+    }
+
     #[test]
-    fn neutral_scan_and_reference_fit_one_curve_in_each_method() {
+    fn neutral_scan_and_reference_fit_one_curve_in_either_direction() {
         let scan = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
         let transform = ColorTransform::prophoto().prepare().unwrap();
-        let reference = RgbImage::from_fn(8, 8, |x, y| {
-            let input = transform.to_working_gray(f64::from(scan.get_pixel(x, y)[0]));
-            Pixel([(transform.from_working_gray(1.0 - input) * 255.0).round() as u8; 3])
+        for ascending in [false, true] {
+            let reference = RgbImage::from_fn(8, 8, |x, y| {
+                let input = transform.to_working_gray(f64::from(scan.get_pixel(x, y)[0]));
+                let output = if ascending { input } else { 1.0 - input };
+                Pixel([(transform.from_working_gray(output) * 255.0).round() as u8; 3])
+            });
+            for method in [FitMethod::Paired, FitMethod::Optimize] {
+                let curves = fit_curves(&scan, &reference, 65, 0.0, Some(6), method).unwrap();
+                let CurveSet::Monochrome { gray } = curves else {
+                    panic!("Pure monochrome images should fit one intensity curve");
+                };
+                assert_curve_direction(&gray, ascending);
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_fitting_infers_each_channel_direction_independently() {
+        let scan = Rgb32FImage::from_fn(8, 8, |x, y| {
+            Pixel([
+                0.1 + x as f32 * 0.035,
+                0.12 + y as f32 * 0.028,
+                0.08 + (x + y) as f32 * 0.016,
+            ])
         });
-        for method in [FitMethod::Histogram, FitMethod::Paired, FitMethod::Optimize] {
-            let curves = fit_curves(&scan, &reference, 65, 0.0, Some(6), method).unwrap();
-            let CurveSet::Monochrome { gray } = curves else {
-                panic!("Pure monochrome images should fit one intensity curve");
-            };
-            assert!((2..=6).contains(&gray.len()));
-            assert!(
-                gray.windows(2)
-                    .all(|p| p[0][0] < p[1][0] && p[0][1] >= p[1][1])
-            );
+        let transform = ColorTransform::prophoto().prepare().unwrap();
+        for ascending in [[false; 3], [true; 3], [true, false, true]] {
+            let reference = RgbImage::from_fn(8, 8, |x, y| {
+                let input = transform.to_working_rgb(scan.get_pixel(x, y).0.map(f64::from));
+                let output = std::array::from_fn(|channel| {
+                    let value = input[channel];
+                    let mapped = if ascending[channel] {
+                        value
+                    } else {
+                        1.0 - value
+                    };
+                    // Keep even the mixed-direction reference inside the sRGB gamut.
+                    0.3 + 0.4 * mapped
+                });
+                Pixel(
+                    transform
+                        .from_working_rgb(output)
+                        .map(|value| (value * 255.0).round() as u8),
+                )
+            });
+            for method in [FitMethod::Paired, FitMethod::Optimize] {
+                let curves = fit_curves(&scan, &reference, 65, 0.0, Some(6), method).unwrap();
+                let CurveSet::Rgb { red, green, blue } = curves else {
+                    panic!("Color images should fit independent channel curves");
+                };
+                for (curve, ascending) in [red, green, blue].iter().zip(ascending) {
+                    assert_curve_direction(curve, ascending);
+                }
+            }
         }
     }
 

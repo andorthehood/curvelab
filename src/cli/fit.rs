@@ -20,7 +20,7 @@ use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
 pub(super) struct FitArgs {
     /// Original linear DNG (RGB or monochrome).
     dng: PathBuf,
-    /// Positive reference JPEG.
+    /// Reference JPEG.
     reference: PathBuf,
     /// Number of initial fitted samples per curve.
     #[arg(long, default_value_t = 65)]
@@ -34,12 +34,12 @@ pub(super) struct FitArgs {
     /// Fraction to exclude from scan edges during fitting.
     #[arg(long, default_value_t = 0.0)]
     trim: f64,
-    /// Skip registration and use the entire scan.
+    /// Skip registration for already-aligned full-frame images.
     #[arg(long, conflicts_with_all = ["rotation", "crop"])]
-    no_align: bool,
-    /// Fitting algorithm (paired by default, histogram with --no-align).
-    #[arg(long, value_enum)]
-    method: Option<FitMethod>,
+    already_aligned: bool,
+    /// Fitting algorithm.
+    #[arg(long, value_enum, default_value = "paired")]
+    method: FitMethod,
     /// Manual rotation in degrees counterclockwise.
     #[arg(long, allow_hyphen_values = true)]
     rotation: Option<f64>,
@@ -85,7 +85,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     } else {
         None
     };
-    let manual = if args.no_align || args.rotation.is_some() || args.crop.is_some() {
+    let manual = if args.already_aligned || args.rotation.is_some() || args.crop.is_some() {
         let rotation = args.rotation.unwrap_or(0.0);
         let crop = args
             .crop
@@ -96,7 +96,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     } else {
         None
     };
-    let scan = load_dng(&args.dng).context("Cannot load the negative scan")?;
+    let scan = load_dng(&args.dng).context("Cannot load the linear DNG")?;
     let reference = load_reference(&args.reference).context("Cannot load the reference JPEG")?;
     let (rotation, crop) = match (manual, existing.as_ref()) {
         (Some(geometry), _) => geometry,
@@ -110,11 +110,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     } else {
         apply_geometry(&scan, rotation, crop)?
     };
-    let method = args.method.unwrap_or(if args.no_align {
-        FitMethod::Histogram
-    } else {
-        FitMethod::Paired
-    });
+    let method = args.method;
     let curves = fit_curves_with_tolerance(
         &scan,
         &reference,
@@ -139,7 +135,6 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         "Curve fit: {}",
         match method {
             FitMethod::Paired => "paired",
-            FitMethod::Histogram => "histogram",
             FitMethod::Optimize => "optimize",
         }
     );
@@ -183,6 +178,41 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn fitting_requires_alignment_and_defaults_to_paired() {
+        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command");
+        };
+        assert_eq!(args.method, FitMethod::Paired);
+        assert!(!args.already_aligned);
+
+        let cli = Cli::try_parse_from([
+            "curvelab",
+            "fit",
+            "scan.dng",
+            "reference.jpg",
+            "--already-aligned",
+        ])
+        .unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command");
+        };
+        assert_eq!(args.method, FitMethod::Paired);
+        assert!(args.already_aligned);
+
+        for invalid in [
+            vec!["--no-align"],
+            vec!["--method", "histogram"],
+            vec!["--already-aligned", "--rotation", "90"],
+            vec!["--already-aligned", "--crop", "0", "0", "1", "1"],
+        ] {
+            let mut command = vec!["curvelab", "fit", "scan.dng", "reference.jpg"];
+            command.extend(invalid);
+            assert!(Cli::try_parse_from(command).is_err());
+        }
     }
 
     #[test]

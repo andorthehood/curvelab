@@ -39,7 +39,7 @@ The RGB example contains a clone spot and a linear exposure gradient recorded in
 ```sh
 demo_dir=$(mktemp -d)
 cp tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
-target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --no-align --method paired
+target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --already-aligned
 target/release/curvelab migrate-lightroom-retouching "$demo_dir/color-negative.dng"
 target/release/curvelab migrate-lightroom-gradients "$demo_dir/color-negative.dng"
 target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --method paired --force --preserve-edits
@@ -50,7 +50,7 @@ The rendered image is `$demo_dir/rendered.jpg`. For a minimal fitting example us
 
 ```sh
 cp tests/fixtures/monochrome-negative.dng "$demo_dir/monochrome-negative.dng"
-target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg --no-align --method paired
+target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg --already-aligned
 ```
 
 ## CLI
@@ -95,11 +95,10 @@ The refit uses the current CurveLab retouches and gradients on the uncropped lin
 
 ### Curve fitting
 
-Automatic fitting currently assumes descending tone curves, as used to invert negatives. The renderer accepts editable ascending curves as well.
+Automatic fitting works with both positives and negatives. It determines the direction of each curve from corresponding pixels in the DNG and reference image.
 
-- `paired` (default) estimates descending curves from corresponding pixels after alignment.
+- `paired` (default) estimates monotonic curves from corresponding pixels after alignment.
 - `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. No extra correction parameters are stored.
-- `histogram` matches reversed per-channel quantiles and is suitable when the crop cannot be registered. It is the default with `--no-align`.
 
 Fitting samples a reduced-resolution version of the images. Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
 
@@ -113,7 +112,7 @@ A neutral monochrome scan and neutral reference use one fitted gray curve. Its o
 
 ### Crop and rotation
 
-The fitter uses image features to find the scan's rotation and crop. Geometry is relative to the stored image orientation.
+The fitter uses image features to find the scan's rotation and crop, checking both contrast polarities automatically. Geometry is relative to the stored image orientation.
 
 For a manual alignment, supply the rotation in degrees counterclockwise and the crop as normalized `[left, top, right, bottom]` bounds of the expanded rotated image.
 
@@ -121,7 +120,7 @@ For a manual alignment, supply the rotation in degrees counterclockwise and the 
 curvelab fit scan.dng reference.jpg --rotation 0.35 --crop 0.04 0.12 0.90 0.94
 ```
 
-Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge during fitting, from both images for paired and optimization mode and the scan for histogram mode. The saved geometry determines the actual output crop.
+Use `--already-aligned` when the entire DNG and reference image have matching crop and orientation. `--trim` excludes a fraction from each edge of both aligned images during fitting. The saved geometry determines the actual output crop.
 
 ## Embedded settings
 

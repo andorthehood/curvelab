@@ -1,4 +1,4 @@
-//! Estimate a negative's crop and rotation from matching image features.
+//! Estimate a scan's crop and rotation from matching image features.
 
 use std::collections::HashMap;
 
@@ -26,6 +26,8 @@ struct Similarity {
     rotation: f64,
     scale: f64,
     offset: [f64; 2],
+    inliers: usize,
+    residual: f64,
 }
 
 fn thumbnail_dimensions(width: u32, height: u32) -> Result<(u32, u32, [f64; 2])> {
@@ -75,8 +77,8 @@ fn negative_thumbnail(scan: &Rgb32FImage) -> Result<(RgbImage, [f64; 2])> {
         };
     }
 
-    // Stretch each occupied input range separately and invert the negative to
-    // expose scene structure solely for feature detection.
+    // Stretch each occupied input range separately and invert it to expose
+    // scene structure for the negative-polarity feature detection pass.
     let image = RgbImage::from_fn(width, height, |x, y| {
         let pixel = thumbnail.get_pixel(x, y);
         image::Rgb(std::array::from_fn(|channel| {
@@ -99,39 +101,40 @@ fn feature_image(thumbnail: &RgbImage) -> Result<Mat> {
     Ok(enhanced)
 }
 
-fn matched_points(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(Vec<Correspondence>, f64)> {
-    let (source_thumb, source_scale) = negative_thumbnail(scan)?;
-    let (width, height, reference_scale) =
-        thumbnail_dimensions(reference.width(), reference.height())?;
-    let reference_thumb = resize_reference(reference, width, height)?;
+struct Features {
+    keys: Vector<KeyPoint>,
+    descriptors: Mat,
+    scale: [f64; 2],
+}
 
-    let mut detector = features2d::SIFT::create_def()?;
-    detector.set_n_features(6000)?;
-    detector.set_contrast_threshold(0.01)?;
-    let mut source_keys = Vector::<KeyPoint>::new();
-    let mut target_keys = Vector::<KeyPoint>::new();
-    let mut source_descriptors = Mat::default();
-    let mut target_descriptors = Mat::default();
+fn detect_features(
+    detector: &mut core::Ptr<features2d::SIFT>,
+    thumbnail: &RgbImage,
+    scale: [f64; 2],
+) -> Result<Features> {
+    let mut keys = Vector::new();
+    let mut descriptors = Mat::default();
     detector.detect_and_compute_def(
-        &feature_image(&source_thumb)?,
+        &feature_image(thumbnail)?,
         &core::no_array(),
-        &mut source_keys,
-        &mut source_descriptors,
-    )?;
-    detector.detect_and_compute_def(
-        &feature_image(&reference_thumb)?,
-        &core::no_array(),
-        &mut target_keys,
-        &mut target_descriptors,
+        &mut keys,
+        &mut descriptors,
     )?;
     ensure!(
-        !source_descriptors.empty() && !target_descriptors.empty(),
+        !descriptors.empty(),
         "Could not register images: insufficient image features"
     );
+    Ok(Features {
+        keys,
+        descriptors,
+        scale,
+    })
+}
 
+fn matched_points(source: &Features, target: &Features) -> Result<Vec<Correspondence>> {
     let matcher = features2d::BFMatcher::create(core::NORM_L2, false)?;
     let mut neighbors = Vector::<Vector<DMatch>>::new();
-    matcher.knn_train_match_def(&source_descriptors, &target_descriptors, &mut neighbors, 2)?;
+    matcher.knn_train_match_def(&source.descriptors, &target.descriptors, &mut neighbors, 2)?;
 
     // Lowe's ratio excludes ambiguous features. Keep the best source per
     // reference feature and preserve the original order of matches.
@@ -164,20 +167,20 @@ fn matched_points(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(Vec<Corre
     // continuous edge coordinates to match the renderer's geometry.
     let mut correspondences = Vec::with_capacity(best.len());
     for matched in best {
-        let source = source_keys.get(matched.query_idx.try_into()?)?.pt();
-        let target = target_keys.get(matched.train_idx.try_into()?)?.pt();
+        let source_point = source.keys.get(matched.query_idx.try_into()?)?.pt();
+        let target_point = target.keys.get(matched.train_idx.try_into()?)?.pt();
         correspondences.push(Correspondence {
             source: [
-                (f64::from(source.x) + 0.5) / source_scale[0],
-                (f64::from(source.y) + 0.5) / source_scale[1],
+                (f64::from(source_point.x) + 0.5) / source.scale[0],
+                (f64::from(source_point.y) + 0.5) / source.scale[1],
             ],
             target: [
-                (f64::from(target.x) + 0.5) / reference_scale[0],
-                (f64::from(target.y) + 0.5) / reference_scale[1],
+                (f64::from(target_point.x) + 0.5) / target.scale[0],
+                (f64::from(target_point.y) + 0.5) / target.scale[1],
             ],
         });
     }
-    Ok((correspondences, reference_scale[0].min(reference_scale[1])))
+    Ok(correspondences)
 }
 
 fn transform(linear: [[f64; 2]; 2], point: [f64; 2]) -> [f64; 2] {
@@ -329,6 +332,8 @@ fn similarity(
         rotation,
         scale,
         offset,
+        inliers: inliers.len(),
+        residual,
     })
 }
 
@@ -384,13 +389,47 @@ fn crop_from_similarity(
 
 /// Estimate rotation and normalized crop using only the two images' pixels.
 pub fn estimate_geometry(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(f64, [f64; 4])> {
-    let (matches, reference_scale) = matched_points(scan, reference)?;
+    let (mut source_thumb, source_scale) = negative_thumbnail(scan)?;
+    let (width, height, target_scale) =
+        thumbnail_dimensions(reference.width(), reference.height())?;
+    let reference_thumb = resize_reference(reference, width, height)?;
     let reference_size = [f64::from(reference.width()), f64::from(reference.height())];
-    let fit = similarity(&matches, reference_scale, reference_size)?;
-    Ok((
-        fit.rotation,
-        crop_from_similarity(scan.width(), scan.height(), reference_size, &fit)?,
-    ))
+    let reference_scale = target_scale[0].min(target_scale[1]);
+
+    let mut detector = features2d::SIFT::create_def()?;
+    detector.set_n_features(6000)?;
+    detector.set_contrast_threshold(0.01)?;
+    let target = detect_features(&mut detector, &reference_thumb, target_scale)?;
+    let mut register = |thumbnail: &RgbImage| -> Result<(Similarity, [f64; 4])> {
+        let source = detect_features(&mut detector, thumbnail, source_scale)?;
+        let matches = matched_points(&source, &target)?;
+        let fit = similarity(&matches, reference_scale, reference_size)?;
+        let crop = crop_from_similarity(scan.width(), scan.height(), reference_size, &fit)?;
+        Ok((fit, crop))
+    };
+
+    // Evaluate both contrast polarities. Only geometries that pass all the
+    // existing reliability checks are eligible for selection.
+    let negative = register(&source_thumb);
+    image::imageops::invert(&mut source_thumb);
+    let positive = register(&source_thumb);
+    let (fit, crop) = match (negative, positive) {
+        (Ok(negative), Ok(positive)) => {
+            if positive.0.inliers > negative.0.inliers
+                || (positive.0.inliers == negative.0.inliers
+                    && positive.0.residual < negative.0.residual)
+            {
+                positive
+            } else {
+                negative
+            }
+        }
+        (Ok(fit), Err(_)) | (Err(_), Ok(fit)) => fit,
+        (Err(negative), Err(positive)) => anyhow::bail!(
+            "Could not register images in either contrast polarity (inverted: {negative:#}; direct: {positive:#})"
+        ),
+    };
+    Ok((fit.rotation, crop))
 }
 
 #[cfg(test)]
@@ -403,10 +442,49 @@ mod tests {
             rotation: 90.0,
             scale: 2.0,
             offset: [-100.0, 700.0],
+            inliers: MIN_INLIERS,
+            residual: 0.0,
         };
         let crop = crop_from_similarity(500, 300, [400.0, 600.0], &fit).unwrap();
         for (actual, expected) in crop.iter().zip([1.0 / 6.0, 0.3, 5.0 / 6.0, 0.9]) {
             assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
         }
+    }
+
+    #[test]
+    fn aligns_rotated_crop_for_both_contrast_polarities() {
+        // Deterministic patterns at several scales give SIFT distinct features
+        // distributed across the image.
+        let texture = |x: u32, y: u32, block: u32| {
+            let seed = (x / block).wrapping_mul(0x9E3779B9) ^ (y / block).wrapping_mul(0x85EBCA6B);
+            ((seed ^ (seed >> 16)).wrapping_mul(0x7FEB352D) >> 24) as u16
+        };
+        let positive = RgbImage::from_fn(540, 430, |x, y| {
+            let intensity =
+                (texture(x, y, 11) + 2 * texture(x, y, 29) + texture(x + 17, y + 5, 7)) / 4;
+            image::Rgb([intensity as u8; 3])
+        });
+        let rotated = image::imageops::rotate90(&positive);
+        let reference = image::imageops::crop_imm(&rotated, 37, 53, 350, 410).to_image();
+        let expected_crop = [37.0 / 430.0, 53.0 / 540.0, 387.0 / 430.0, 463.0 / 540.0];
+
+        for inverted in [false, true] {
+            let scan = Rgb32FImage::from_fn(positive.width(), positive.height(), |x, y| {
+                let value = f32::from(positive.get_pixel(x, y)[0]) / 255.0;
+                image::Rgb([if inverted { 1.0 - value } else { value }; 3])
+            });
+            let (rotation, crop) = estimate_geometry(&scan, &reference).unwrap();
+            assert!((rotation + 90.0).abs() < 0.1, "{rotation}");
+            for (actual, expected) in crop.iter().zip(expected_crop) {
+                assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_images_without_distinctive_features() {
+        let scan = Rgb32FImage::from_pixel(100, 100, image::Rgb([0.5; 3]));
+        let reference = RgbImage::from_pixel(100, 100, image::Rgb([128; 3]));
+        assert!(estimate_geometry(&scan, &reference).is_err());
     }
 }

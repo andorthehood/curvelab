@@ -5,13 +5,14 @@ use std::{
 };
 
 use curvelab::{
+    jpeg::save_jpeg,
     scan::load_dng,
     settings::{
         CurveSet, Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot,
         SETTINGS_VERSION, Settings,
     },
 };
-use image::RgbImage;
+use image::{Rgb, RgbImage};
 use tempfile::TempDir;
 
 fn fixture_directory() -> PathBuf {
@@ -83,7 +84,7 @@ fn color_negative_fit_migrate_refit_and_render() {
             "fit",
             "color-negative.dng",
             "color-reference.jpg",
-            "--no-align",
+            "--already-aligned",
             "--method",
             "paired",
             "--output",
@@ -192,7 +193,7 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
             "fit",
             "monochrome-negative.dng",
             "monochrome-reference.jpg",
-            "--no-align",
+            "--already-aligned",
             "--method",
             "paired",
             "--output",
@@ -203,7 +204,11 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
     assert_eq!(settings.version, SETTINGS_VERSION);
     assert_eq!(settings.rotation, 0.0);
     assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
-    assert!(matches!(settings.curves, CurveSet::Monochrome { .. }));
+    let CurveSet::Monochrome { gray } = &settings.curves else {
+        panic!("Expected a monochrome curve");
+    };
+    assert!(gray.first().unwrap()[1] > gray.last().unwrap()[1]);
+    assert!(gray.windows(2).all(|pair| pair[0][1] >= pair[1][1]));
     assert!(settings.retouches.is_empty());
     assert!(settings.gradients.is_empty());
     assert_eq!(load_dng(&dng).unwrap(), original);
@@ -228,4 +233,55 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
     // The default adaptive tolerance gives about 4.3 levels of mean error on
     // this fixture. Leave room for fitting and JPEG rounding across platforms.
     assert_reference_match(&rendered, &reference, 6.0);
+}
+
+#[test]
+fn monochrome_positive_fits_ascending_curve_and_renders() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path();
+    let dng = directory.join("positive.dng");
+    fs::copy(fixture_directory().join("monochrome-negative.dng"), &dng).unwrap();
+    let original = load_dng(&dng).unwrap();
+
+    // Encode the stored linear intensities into a positive sRGB reference.
+    let reference = RgbImage::from_fn(original.width(), original.height(), |x, y| {
+        let linear = f64::from(original.get_pixel(x, y)[0]).clamp(0.0, 1.0);
+        let encoded = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        Rgb([(encoded * 255.0).round() as u8; 3])
+    });
+    let reference_path = directory.join("positive-reference.jpg");
+    save_jpeg(&reference_path, &reference, 95).unwrap();
+
+    run(
+        directory,
+        &[
+            "fit",
+            "positive.dng",
+            "positive-reference.jpg",
+            "--already-aligned",
+            "--output",
+            "fitted.jpg",
+        ],
+    );
+    let settings = inspect(directory, "positive.dng");
+    let CurveSet::Monochrome { gray } = &settings.curves else {
+        panic!("Expected a monochrome curve");
+    };
+    assert!(gray.first().unwrap()[1] < gray.last().unwrap()[1]);
+    assert!(gray.windows(2).all(|pair| pair[0][1] <= pair[1][1]));
+    assert_eq!(settings.rotation, 0.0);
+    assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(load_dng(&dng).unwrap(), original);
+
+    run(
+        directory,
+        &["render", "positive.dng", "--output", "rendered.jpg"],
+    );
+    let rendered = decoded_jpeg(&directory.join("rendered.jpg"));
+    assert_eq!(rendered, decoded_jpeg(&directory.join("fitted.jpg")));
+    assert_reference_match(&rendered, &decoded_jpeg(&reference_path), 6.0);
 }
