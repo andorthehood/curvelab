@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -7,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use curvelab::{
     color::ColorTransform,
+    embedded::{has_settings, read_settings, write_settings},
     fitting::{FitMethod, fit_curves},
     geometry::{apply_geometry, validate_geometry},
     jpeg::{load_reference, save_jpeg},
@@ -15,6 +17,8 @@ use curvelab::{
     scan::load_dng,
     settings::Settings,
 };
+use image::RgbImage;
+use tempfile::NamedTempFile;
 
 #[derive(Parser)]
 #[command(
@@ -28,10 +32,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Fit curves and render a new JPEG.
+    /// Fit curves, embed the settings in the DNG and render a new JPEG.
     Fit(FitArgs),
-    /// Render a scan using saved curve JSON.
+    /// Render a scan using its embedded settings.
     Render(RenderArgs),
+    /// Print a DNG's embedded settings as JSON.
+    Inspect { dng: PathBuf },
+    /// Write settings from JSON on standard input into a DNG.
+    Set(SetArgs),
 }
 
 #[derive(Args)]
@@ -40,9 +48,6 @@ struct FitArgs {
     dng: PathBuf,
     /// Positive reference JPEG.
     reference: PathBuf,
-    /// JSON output path (defaults to <scan>.curves.json).
-    #[arg(long)]
-    curves: Option<PathBuf>,
     /// Number of initial fitted samples per curve.
     #[arg(long, default_value_t = 65)]
     points: usize,
@@ -72,10 +77,17 @@ struct FitArgs {
 struct RenderArgs {
     /// Original RGB scanner DNG.
     dng: PathBuf,
-    /// Saved geometry, ProPhoto conversion and RGB curves.
-    curves: PathBuf,
     #[command(flatten)]
     options: OutputArgs,
+}
+
+#[derive(Args)]
+struct SetArgs {
+    /// RGB scanner DNG to receive the settings.
+    dng: PathBuf,
+    /// Replace existing embedded CurveLab settings.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -86,7 +98,7 @@ struct OutputArgs {
     /// JPEG quality, 1–100.
     #[arg(long, default_value_t = 95, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
-    /// Overwrite existing output files.
+    /// Overwrite existing JPEGs and, when fitting, existing embedded settings.
     #[arg(long)]
     force: bool,
 }
@@ -120,24 +132,47 @@ fn same_path(left: &Path, right: &Path) -> bool {
     false
 }
 
-fn check_outputs(inputs: &[&Path], outputs: &[&Path], force: bool) -> Result<()> {
-    let mut identities = inputs
+fn check_output(inputs: &[&Path], output: &Path, force: bool) -> Result<PathBuf> {
+    let identities = inputs
         .iter()
         .map(|path| path.canonicalize())
         .collect::<std::io::Result<Vec<_>>>()?;
-    for path in outputs {
-        let identity = path_identity(path)?;
-        ensure!(
-            !identities.iter().any(|other| same_path(&identity, other)),
-            "Input and output files must be different"
-        );
-        ensure!(
-            !path.exists() || force,
-            "{} already exists; choose another path or use --force",
-            path.display()
-        );
-        identities.push(identity);
+    let identity = path_identity(output)?;
+    ensure!(
+        !identities.iter().any(|other| same_path(&identity, other)),
+        "Input and output files must be different"
+    );
+    ensure!(
+        !identity.exists() || identity.is_file(),
+        "Output path is not a regular file: {}",
+        output.display()
+    );
+    ensure!(
+        !identity.exists() || force,
+        "{} already exists; choose another path or use --force",
+        output.display()
+    );
+    Ok(identity)
+}
+
+fn stage_jpeg(destination: &Path, image: &RgbImage, quality: u8) -> Result<NamedTempFile> {
+    let directory = destination.parent().context("Invalid JPEG output path")?;
+    let temp = NamedTempFile::new_in(directory)
+        .with_context(|| format!("Cannot create a JPEG in {}", directory.display()))?;
+    save_jpeg(temp.path(), image, quality)?;
+    temp.as_file()
+        .sync_all()
+        .context("Could not finish writing JPEG")?;
+    Ok(temp)
+}
+
+fn publish_jpeg(temp: NamedTempFile, destination: &Path, force: bool) -> Result<()> {
+    if force {
+        temp.persist(destination)
+    } else {
+        temp.persist_noclobber(destination)
     }
+    .with_context(|| format!("Could not publish JPEG {}", destination.display()))?;
     Ok(())
 }
 
@@ -154,18 +189,20 @@ fn fit_image(args: FitArgs) -> Result<()> {
         (0.0..0.5).contains(&args.trim),
         "--trim must be at least 0 and less than 0.5"
     );
-    let curves_path = args
-        .curves
-        .unwrap_or_else(|| args.dng.with_extension("curves.json"));
     let output_path = args
         .options
         .output
         .unwrap_or_else(|| args.dng.with_extension("matched.jpg"));
-    check_outputs(
+    let destination = check_output(
         &[&args.dng, &args.reference],
-        &[&curves_path, &output_path],
+        &output_path,
         args.options.force,
     )?;
+    ensure!(
+        args.options.force || !has_settings(&args.dng)?,
+        "{} already contains CurveLab settings; use --force to replace them",
+        args.dng.display()
+    );
     let manual = if args.no_align || args.rotation.is_some() || args.crop.is_some() {
         let rotation = args.rotation.unwrap_or(0.0);
         let crop = args
@@ -199,8 +236,10 @@ fn fit_image(args: FitArgs) -> Result<()> {
     )?;
     let settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
     let image = render_curves(&scan, &settings)?;
-    settings.write(&curves_path)?;
-    save_jpeg(&output_path, &image, args.options.quality)?;
+    let staged = stage_jpeg(&destination, &image, args.options.quality)?;
+    write_settings(&args.dng, &settings, args.options.force)?;
+    publish_jpeg(staged, &destination, args.options.force)
+        .context("Settings were embedded successfully; JPEG export failed. Use render to retry.")?;
     println!("Rotation: {rotation:.3}°, crop: {crop:?}");
     println!(
         "Curve fit: {}",
@@ -211,7 +250,7 @@ fn fit_image(args: FitArgs) -> Result<()> {
         }
     );
     println!("Working space: ProPhoto RGB");
-    println!("Curves: {}", curves_path.display());
+    println!("Settings embedded in: {}", args.dng.display());
     println!(
         "JPEG: {} ({} × {})",
         output_path.display(),
@@ -226,15 +265,12 @@ fn render_image(args: RenderArgs) -> Result<()> {
         .options
         .output
         .unwrap_or_else(|| args.dng.with_extension("matched.jpg"));
-    check_outputs(
-        &[&args.dng, &args.curves],
-        &[&output_path],
-        args.options.force,
-    )?;
-    let settings = Settings::read(&args.curves)?;
+    let destination = check_output(&[&args.dng], &output_path, args.options.force)?;
+    let settings = read_settings(&args.dng)?;
     let scan = load_dng(&args.dng).context("Cannot load the negative scan")?;
     let image = render(&scan, &settings)?;
-    save_jpeg(&output_path, &image, args.options.quality)?;
+    let staged = stage_jpeg(&destination, &image, args.options.quality)?;
+    publish_jpeg(staged, &destination, args.options.force)?;
     println!(
         "JPEG: {} ({} × {})",
         output_path.display(),
@@ -244,9 +280,97 @@ fn render_image(args: RenderArgs) -> Result<()> {
     Ok(())
 }
 
+fn set_settings(args: SetArgs) -> Result<()> {
+    ensure!(
+        args.force || !has_settings(&args.dng)?,
+        "{} already contains CurveLab settings; use --force to replace them",
+        args.dng.display()
+    );
+    let mut json = String::new();
+    io::stdin()
+        .read_to_string(&mut json)
+        .context("Could not read CurveLab settings from standard input")?;
+    let settings = Settings::from_json(&json)?;
+    write_settings(&args.dng, &settings, args.force)?;
+    println!("Settings embedded in: {}", args.dng.display());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Fit(args) => fit_image(args),
         Command::Render(args) => render_image(args),
+        Command::Inspect { dng } => {
+            println!("{}", read_settings(&dng)?.to_json()?);
+            Ok(())
+        }
+        Command::Set(args) => set_settings(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_only_accepts_a_dng_path() {
+        assert!(Cli::try_parse_from(["curvelab", "render", "scan.dng"]).is_ok());
+        assert!(Cli::try_parse_from(["curvelab", "render", "scan.dng", "scan.json"]).is_err());
+    }
+
+    #[test]
+    fn fit_has_no_settings_output_argument() {
+        assert!(Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--curves",
+                "scan.json"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn inspect_and_set_work_with_a_dng_path() {
+        assert!(Cli::try_parse_from(["curvelab", "inspect", "scan.dng"]).is_ok());
+        let cli = Cli::try_parse_from(["curvelab", "set", "scan.dng", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Set(SetArgs { force: true, .. })
+        ));
+        assert!(Cli::try_parse_from(["curvelab", "set", "scan.dng", "scan.json"]).is_err());
+    }
+
+    #[test]
+    fn output_cannot_overwrite_input_or_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("scan.dng");
+        fs::write(&input, b"input").unwrap();
+        assert!(check_output(&[&input], &input, true).is_err());
+        assert!(check_output(&[&input], directory.path(), true).is_err());
+        let output = directory.path().join("rendered.jpg");
+        assert!(check_output(&[&input], &output, false).is_ok());
+        fs::write(&output, b"existing").unwrap();
+        assert!(check_output(&[&input], &output, false).is_err());
+        assert!(check_output(&[&input], &output, true).is_ok());
+    }
+
+    #[test]
+    fn staged_jpeg_does_not_change_destination_before_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("rendered.jpg");
+        fs::write(&output, b"existing").unwrap();
+        let image = RgbImage::new(2, 2);
+        let staged = stage_jpeg(&output, &image, 95).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        assert!(publish_jpeg(staged, &output, false).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        let staged = stage_jpeg(&output, &image, 95).unwrap();
+        publish_jpeg(staged, &output, true).unwrap();
+        assert_eq!(&fs::read(&output).unwrap()[..2], &[0xff, 0xd8]);
     }
 }
