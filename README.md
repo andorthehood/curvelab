@@ -40,7 +40,13 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 - `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. No extra correction parameters are stored.
 - `histogram` matches reversed per-channel quantiles and is suitable when the crop cannot be registered. It is the default with `--no-align`.
 
-Fitting samples a reduced-resolution version of the images. Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). At most six Bézier anchors per channel are saved by default. Change the limit using `--max-control-points` (0 retains all fitted points). `--quality` controls JPEG output quality (95 by default).
+Fitting samples a reduced-resolution version of the images. Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
+
+The default tolerance is 12 out of 255 RGB levels. It limits the largest absolute difference in any RGB channel at any pixel of an 800-pixel-wide sRGB preview, compared with the fitting baseline. Optimized fitting evaluates richer candidate curves and uses the best fit according to its existing reference loss. Reductions below six anchors also have to satisfy the tolerance relative to the six-point fit used during calibration.
+
+Set a different tolerance with `--control-point-tolerance` (0 requires identical previews). An optional `--max-control-points` sets an upper limit per curve; 0 retains all fitted points. `--quality` controls JPEG output quality (95 by default).
+
+The tolerance was calibrated with eight scanner photographs, including monochrome, flash, sunlight, and retouched examples. Each photograph was fitted with two through six anchors per curve, exported at JPEG quality 95, and visually compared against its six-point render at 800 pixels wide. The smallest maximum channel difference among visually rejected fits was 14 RGB levels in the exported previews. Remeasuring every rejected fit with the runtime's uncompressed, area-resampled sRGB previews moved that boundary to 13. The default of 12 is the largest integer below the most sensitive observed boundary. With a six-point baseline, it matches five of the visually preferred counts and conservatively keeps one extra point in the other three. This calibration is independent of the requested export quality.
 
 A neutral monochrome scan and neutral reference use one fitted gray curve. Its output remains monochrome. Color scans and tinted references use three independent RGB curves.
 

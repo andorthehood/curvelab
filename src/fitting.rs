@@ -4,15 +4,26 @@ mod optimize;
 mod simplify;
 
 use crate::color::{ColorTransform, PreparedTransform, is_monochrome};
-use crate::geometry::resize_pair;
-use crate::settings::CurveSet;
+use crate::geometry::{resize_pair, resize_reference};
+use crate::renderer::render_curves;
+use crate::settings::{CurveSet, Settings};
 use anyhow::{Result, ensure};
 use image::{ImageBuffer, Pixel, Rgb32FImage, RgbImage};
 use rayon::prelude::*;
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 const MAX_HISTOGRAM_SAMPLES: usize = 1_000_000;
 const MAX_PAIRED_EDGE: u32 = 850;
+const PREVIEW_WIDTH: u32 = 800;
+const CALIBRATION_CONTROL_POINTS: usize = 6;
+
+// Calibrated by visually reviewing two- through six-point fits for eight scanner
+// samples against their six-point fits, then measuring every rejected reduction.
+// The smallest worst-channel difference was 14 in 800-pixel-wide quality-95
+// JPEG previews (Spain, four points), and 13 when remeasured on the uncompressed
+// area-resampled sRGB previews used here. The default is the largest integer
+// strictly below that runtime boundary, independent of JPEG export quality.
+pub const DEFAULT_CONTROL_POINT_TOLERANCE: u8 = 12;
 
 type Point = [f64; 2];
 type Curves = [Vec<Point>; 3];
@@ -35,8 +46,31 @@ pub fn fit_curves(
     reference: &RgbImage,
     points: usize,
     trim: f64,
-    max_control_points: usize,
+    max_control_points: Option<usize>,
     method: FitMethod,
+) -> Result<CurveSet> {
+    fit_curves_with_tolerance(
+        scan,
+        reference,
+        points,
+        trim,
+        max_control_points,
+        method,
+        DEFAULT_CONTROL_POINT_TOLERANCE,
+    )
+}
+
+/// Fit the fewest control points whose rendered preview remains within the
+/// given worst-channel tolerance of a higher-detail fit. An absent ceiling
+/// allows all sampled points; an explicit zero retains the dense curve.
+pub fn fit_curves_with_tolerance(
+    scan: &Rgb32FImage,
+    reference: &RgbImage,
+    points: usize,
+    trim: f64,
+    max_control_points: Option<usize>,
+    method: FitMethod,
+    tolerance: u8,
 ) -> Result<CurveSet> {
     ensure!(
         (2..=1024).contains(&points),
@@ -47,7 +81,7 @@ pub fn fit_curves(
         "Trim must be at least 0 and less than 0.5"
     );
     ensure!(
-        max_control_points != 1,
+        max_control_points != Some(1),
         "A curve requires at least two control points"
     );
     ensure!(
@@ -56,9 +90,139 @@ pub fn fit_curves(
     );
 
     let working = ColorTransform::prophoto().prepare()?;
+    let dense = initial_curves(scan, reference, points, trim, method, &working)?;
+    let fit = |limit| finish_fit(scan, reference, &dense, trim, limit, method, &working);
+
+    if max_control_points == Some(0) {
+        return Ok(fit(0)?.curves);
+    }
+    let dense_count = largest_curve(&dense);
+    let maximum = max_control_points.unwrap_or(dense_count).min(dense_count);
+    if maximum == 2 {
+        return Ok(fit(2)?.curves);
+    }
+
+    let limits = baseline_limits(maximum, max_control_points.is_none(), method);
+    let mut fitted = BTreeMap::new();
+    let mut best = None::<(usize, f64)>;
+    for limit in limits {
+        let candidate = fit(limit)?;
+        if best.is_none_or(|(_, score)| candidate.score < score) {
+            best = Some((limit, candidate.score));
+        }
+        fitted.insert(limit, candidate.curves);
+    }
+
+    let (baseline_limit, _) = best.expect("At least one baseline fit");
+    let baseline = fitted[&baseline_limit].clone();
+    let baseline_count = largest_curve(&baseline);
+    if baseline_count == 2 {
+        return Ok(baseline);
+    }
+    let baseline_preview = preview(scan, &baseline)?;
+
+    // A richer fit can differ from six even when its reference score improves.
+    // Reductions below six must also preserve the calibrated six-point preview.
+    let calibration_preview = if maximum >= CALIBRATION_CONTROL_POINTS {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            fitted.entry(CALIBRATION_CONTROL_POINTS)
+        {
+            entry.insert(fit(CALIBRATION_CONTROL_POINTS)?.curves);
+        }
+        Some(preview(scan, &fitted[&CALIBRATION_CONTROL_POINTS])?)
+    } else {
+        None
+    };
+
+    for limit in 2..baseline_count {
+        let candidate = match fitted.remove(&limit) {
+            Some(curves) => curves,
+            None => fit(limit)?.curves,
+        };
+        let candidate_preview = preview(scan, &candidate)?;
+        if maximum_channel_difference(&candidate_preview, &baseline_preview) > tolerance {
+            continue;
+        }
+        if largest_curve(&candidate) < CALIBRATION_CONTROL_POINTS
+            && let Some(calibration) = &calibration_preview
+            && maximum_channel_difference(&candidate_preview, calibration) > tolerance
+        {
+            continue;
+        }
+        return Ok(candidate);
+    }
+    Ok(baseline)
+}
+
+/// Optimizer scores can regress with additional anchors. Sample several rich
+/// fits, including every count through the fully movable optimizer limit, to
+/// select the strongest baseline using its existing reference loss.
+fn baseline_limits(maximum: usize, uncapped: bool, method: FitMethod) -> Vec<usize> {
+    if method != FitMethod::Optimize {
+        return vec![if uncapped { 0 } else { maximum }];
+    }
+
+    let first = maximum.min(CALIBRATION_CONTROL_POINTS);
+    let last = maximum.min(optimize::MAX_MOVABLE_ANCHORS);
+    let mut limits: Vec<_> = (first..=last).collect();
+    let mut limit = last;
+    while limit < maximum {
+        limit = (limit * 2).min(maximum);
+        limits.push(limit);
+    }
+    if uncapped {
+        limits.push(0);
+    }
+    limits
+}
+
+fn largest_curve(curves: &CurveSet) -> usize {
+    match curves {
+        CurveSet::Rgb { red, green, blue } => red.len().max(green.len()).max(blue.len()),
+        CurveSet::Monochrome { gray } => gray.len(),
+    }
+}
+
+/// Render at the native cropped size first, then compare the same 8-bit
+/// sRGB preview regardless of the requested JPEG quality.
+fn preview(scan: &Rgb32FImage, curves: &CurveSet) -> Result<RgbImage> {
+    let settings = Settings::new(
+        0.0,
+        [0.0, 0.0, 1.0, 1.0],
+        ColorTransform::prophoto(),
+        curves.clone(),
+    );
+    let image = render_curves(scan, &settings)?;
+    if image.width() <= PREVIEW_WIDTH {
+        return Ok(image);
+    }
+    let height = (f64::from(image.height()) * f64::from(PREVIEW_WIDTH) / f64::from(image.width()))
+        .round_ties_even()
+        .max(1.0) as u32;
+    resize_reference(&image, PREVIEW_WIDTH, height)
+}
+
+fn maximum_channel_difference(left: &RgbImage, right: &RgbImage) -> u8 {
+    assert_eq!(left.dimensions(), right.dimensions());
+    left.as_raw()
+        .iter()
+        .zip(right.as_raw())
+        .map(|(&left, &right)| left.abs_diff(right))
+        .max()
+        .unwrap_or(0)
+}
+
+fn initial_curves(
+    scan: &Rgb32FImage,
+    reference: &RgbImage,
+    points: usize,
+    trim: f64,
+    method: FitMethod,
+    working: &PreparedTransform,
+) -> Result<CurveSet> {
     if is_monochrome(scan.as_raw()) && is_monochrome(reference.as_raw()) {
         let (source, target) = match method {
-            FitMethod::Histogram => gray_histogram_samples(scan, reference, trim, &working),
+            FitMethod::Histogram => gray_histogram_samples(scan, reference, trim, working),
             FitMethod::Paired | FitMethod::Optimize => paired_samples(
                 scan,
                 reference,
@@ -67,15 +231,12 @@ pub fn fit_curves(
                 |pixel| working.reference_gray_to_working(f64::from(pixel[0]) / 255.0),
             )?,
         };
-        let mut gray = fit_channel(source, target, points, max_control_points, method)?;
-        if method == FitMethod::Optimize {
-            optimize::refine_gray(scan, reference, &mut gray, trim, &working)?;
-        }
+        let gray = fit_channel(source, target, points, method);
         return Ok(CurveSet::Monochrome { gray });
     }
 
     let (source, target) = match method {
-        FitMethod::Histogram => histogram_samples(scan, reference, trim, &working),
+        FitMethod::Histogram => histogram_samples(scan, reference, trim, working),
         FitMethod::Paired | FitMethod::Optimize => paired_samples(
             scan,
             reference,
@@ -96,34 +257,69 @@ pub fn fit_curves(
         .map(|channel| {
             let source: Vec<_> = source.iter().map(|pixel| pixel[channel]).collect();
             let target: Vec<_> = target.iter().map(|pixel| pixel[channel]).collect();
-            fit_channel(source, target, points, max_control_points, method)
+            fit_channel(source, target, points, method)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let mut channels: Curves = channels.try_into().expect("Exactly three RGB channels");
-
-    if method == FitMethod::Optimize {
-        optimize::refine(scan, reference, &mut channels, trim, &working)?;
-    }
-    let [red, green, blue] = channels;
+        .collect::<Vec<_>>();
+    let [red, green, blue]: Curves = channels.try_into().expect("Exactly three RGB channels");
     Ok(CurveSet::Rgb { red, green, blue })
 }
 
-fn fit_channel(
-    source: Vec<f64>,
-    target: Vec<f64>,
-    points: usize,
-    max_control_points: usize,
+struct FittedCurves {
+    curves: CurveSet,
+    score: f64,
+}
+
+/// Independently simplify and refine each requested limit from the same
+/// initial dense curves, as in a fit with a fixed maximum.
+fn finish_fit(
+    scan: &Rgb32FImage,
+    reference: &RgbImage,
+    dense: &CurveSet,
+    trim: f64,
+    limit: usize,
     method: FitMethod,
-) -> Result<Vec<Point>> {
-    let curve = if method == FitMethod::Histogram {
+    working: &PreparedTransform,
+) -> Result<FittedCurves> {
+    let simplify = |curve: &[Point]| {
+        if limit == 0 {
+            Ok(curve.to_vec())
+        } else {
+            simplify::simplify(curve, limit, method == FitMethod::Optimize)
+        }
+    };
+    let (curves, score) = match dense {
+        CurveSet::Monochrome { gray } => {
+            let mut gray = simplify(gray)?;
+            let score = if method == FitMethod::Optimize {
+                optimize::refine_gray(scan, reference, &mut gray, trim, working)?
+            } else {
+                0.0
+            };
+            (CurveSet::Monochrome { gray }, score)
+        }
+        CurveSet::Rgb { red, green, blue } => {
+            let channels = [red, green, blue]
+                .into_par_iter()
+                .map(|curve| simplify(curve))
+                .collect::<Result<Vec<_>>>()?;
+            let mut channels: Curves = channels.try_into().expect("Exactly three RGB channels");
+            let score = if method == FitMethod::Optimize {
+                optimize::refine(scan, reference, &mut channels, trim, working)?
+            } else {
+                0.0
+            };
+            let [red, green, blue] = channels;
+            (CurveSet::Rgb { red, green, blue }, score)
+        }
+    };
+    Ok(FittedCurves { curves, score })
+}
+
+fn fit_channel(source: Vec<f64>, target: Vec<f64>, points: usize, method: FitMethod) -> Vec<Point> {
+    if method == FitMethod::Histogram {
         fit_histogram_channel(source, target, points)
     } else {
         fit_paired_channel(source, target, points)
-    };
-    if max_control_points == 0 {
-        Ok(curve)
-    } else {
-        simplify::simplify(&curve, max_control_points, method == FitMethod::Optimize)
     }
 }
 
@@ -399,6 +595,77 @@ mod tests {
     }
 
     #[test]
+    fn maximum_preview_difference_preserves_single_channel_errors() {
+        let baseline = RgbImage::from_pixel(800, 4, Pixel([100; 3]));
+        let mut candidate = baseline.clone();
+        candidate.put_pixel(
+            799,
+            3,
+            Pixel([100 - DEFAULT_CONTROL_POINT_TOLERANCE, 100, 100]),
+        );
+        assert_eq!(
+            maximum_channel_difference(&candidate, &baseline),
+            DEFAULT_CONTROL_POINT_TOLERANCE
+        );
+        candidate.put_pixel(
+            799,
+            3,
+            Pixel([100, 100, 100 + DEFAULT_CONTROL_POINT_TOLERANCE + 1]),
+        );
+        assert_eq!(
+            maximum_channel_difference(&candidate, &baseline),
+            DEFAULT_CONTROL_POINT_TOLERANCE + 1
+        );
+        assert_eq!(maximum_channel_difference(&baseline, &baseline), 0);
+    }
+
+    #[test]
+    fn richer_limits_include_dense_and_respect_an_explicit_ceiling() {
+        assert_eq!(
+            baseline_limits(63, true, FitMethod::Optimize),
+            [6, 7, 8, 9, 10, 11, 12, 24, 48, 63, 0]
+        );
+        assert_eq!(
+            baseline_limits(10, false, FitMethod::Optimize),
+            [6, 7, 8, 9, 10]
+        );
+        assert_eq!(baseline_limits(4, false, FitMethod::Optimize), [4]);
+        assert_eq!(baseline_limits(63, true, FitMethod::Paired), [0]);
+    }
+
+    #[test]
+    fn monochrome_fit_selects_the_fewest_points_within_tolerance() {
+        let scan = Rgb32FImage::from_fn(64, 1, |x, _| Pixel([(x as f32 + 1.0) / 65.0; 3]));
+        let transform = ColorTransform::prophoto().prepare().unwrap();
+        let reference = RgbImage::from_fn(64, 1, |x, _| {
+            let input = transform.to_working_gray(f64::from(scan.get_pixel(x, 0)[0]));
+            let output = (1.0 - input).powi(3);
+            Pixel([(transform.from_working_gray(output) * 255.0).round() as u8; 3])
+        });
+
+        let dense =
+            fit_curves_with_tolerance(&scan, &reference, 65, 0.0, Some(0), FitMethod::Paired, 255)
+                .unwrap();
+        let loose =
+            fit_curves_with_tolerance(&scan, &reference, 65, 0.0, None, FitMethod::Paired, 255)
+                .unwrap();
+        let exact =
+            fit_curves_with_tolerance(&scan, &reference, 65, 0.0, None, FitMethod::Paired, 0)
+                .unwrap();
+
+        assert!(largest_curve(&dense) > 6);
+        assert_eq!(largest_curve(&loose), 2);
+        assert!(largest_curve(&exact) > 6);
+        assert_eq!(
+            maximum_channel_difference(
+                &preview(&scan, &exact).unwrap(),
+                &preview(&scan, &dense).unwrap()
+            ),
+            0
+        );
+    }
+
+    #[test]
     fn neutral_scan_and_reference_fit_one_curve_in_each_method() {
         let scan = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
         let transform = ColorTransform::prophoto().prepare().unwrap();
@@ -407,7 +674,7 @@ mod tests {
             Pixel([(transform.from_working_gray(1.0 - input) * 255.0).round() as u8; 3])
         });
         for method in [FitMethod::Histogram, FitMethod::Paired, FitMethod::Optimize] {
-            let curves = fit_curves(&scan, &reference, 65, 0.0, 6, method).unwrap();
+            let curves = fit_curves(&scan, &reference, 65, 0.0, Some(6), method).unwrap();
             let CurveSet::Monochrome { gray } = curves else {
                 panic!("Pure monochrome images should fit one intensity curve");
             };
@@ -429,7 +696,7 @@ mod tests {
             (&gray_scan, &tinted_reference),
             (&tinted_scan, &gray_reference),
         ] {
-            let curves = fit_curves(scan, reference, 65, 0.0, 6, FitMethod::Paired).unwrap();
+            let curves = fit_curves(scan, reference, 65, 0.0, Some(6), FitMethod::Paired).unwrap();
             assert!(matches!(curves, CurveSet::Rgb { .. }));
         }
     }
