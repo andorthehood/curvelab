@@ -1,5 +1,9 @@
 //! Read reference colors as sRGB and write full-resolution sRGB JPEGs.
-use std::{fs::File, io::BufReader, path::Path};
+use std::{
+    fs::File,
+    io::{BufReader, BufWriter, Write},
+    path::Path,
+};
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, ImageDecoder, RgbImage, codecs::jpeg::JpegDecoder};
@@ -53,9 +57,11 @@ pub fn save_jpeg(path: &Path, image: &RgbImage, quality: u8) -> Result<()> {
     let width = u16::try_from(image.width()).context("Image is too wide for JPEG")?;
     let height = u16::try_from(image.height()).context("Image is too tall for JPEG")?;
     let profile = Profile::new_srgb().icc()?;
-    let mut encoder = Encoder::new_file(path, quality)?;
+    let mut writer = BufWriter::new(File::create(path)?);
+    let mut encoder = Encoder::new(&mut writer, quality);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
     encoder.add_icc_profile(&profile)?;
     encoder.encode(image.as_raw(), width, height, ColorType::Rgb)?;
+    writer.flush()?;
     Ok(())
 }

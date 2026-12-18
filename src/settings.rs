@@ -1,7 +1,5 @@
 //! Self-contained rotation, crop, color transform and editable RGB curves.
 
-use std::{fs, path::Path};
-
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +60,7 @@ impl Settings {
     pub(crate) fn validate_format(&self) -> Result<()> {
         ensure!(
             self.version == SETTINGS_VERSION,
-            "Unsupported curve file version {}; expected {SETTINGS_VERSION}",
+            "Unsupported settings version {}; expected {SETTINGS_VERSION}",
             self.version
         );
         Ok(())
@@ -78,23 +76,20 @@ impl Settings {
         Ok(())
     }
 
-    pub fn read(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("Could not read curve file {}", path.display()))?;
-        let settings: Self = serde_json::from_str(&text)
-            .with_context(|| format!("Invalid curve file {}", path.display()))?;
+    /// Parse and validate the JSON representation of embedded settings.
+    pub fn from_json(text: &str) -> Result<Self> {
+        let settings: Self =
+            serde_json::from_str(text).context("Invalid CurveLab settings JSON")?;
         settings.validate()?;
         Ok(settings)
     }
 
-    pub fn write(&self, path: impl AsRef<Path>) -> Result<()> {
+    /// Serialize settings with one compact coordinate pair per line.
+    pub fn to_json(&self) -> Result<String> {
         self.validate()?;
-        let mut text = compact_coordinate_arrays(&serde_json::to_string_pretty(self)?);
-        text.push('\n');
-        let path = path.as_ref();
-        fs::write(path, text)
-            .with_context(|| format!("Could not write curve file {}", path.display()))
+        Ok(compact_coordinate_arrays(&serde_json::to_string_pretty(
+            self,
+        )?))
     }
 }
 
@@ -138,19 +133,18 @@ mod tests {
         settings
             .red
             .insert(1, [0.12345678901234567, 0.9876543210987654]);
-        let json = compact_coordinate_arrays(&serde_json::to_string_pretty(&settings).unwrap());
+        let json = settings.to_json().unwrap();
         assert!(
             json.lines()
                 .any(|line| line.trim_start().starts_with("[0.1234567890")
                     && line.contains(", 0.9876543210")
                     && line.ends_with("],"))
         );
-        let decoded: Settings = serde_json::from_str(&json).unwrap();
+        let decoded = Settings::from_json(&json).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["version"], 1);
         assert_eq!(value["curve_interpolation"], "pchip_bezier");
         assert_eq!(value["display_color_space"], "srgb");
-        decoded.validate().unwrap();
         assert_eq!(decoded, settings);
     }
 
@@ -159,7 +153,7 @@ mod tests {
         let settings = serde_json::to_value(identity_settings()).unwrap();
         let mut unknown = settings.clone();
         unknown["interpolation"] = serde_json::json!("linear");
-        assert!(serde_json::from_value::<Settings>(unknown).is_err());
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
         for field in [
             "version",
             "curve_interpolation",
@@ -168,7 +162,7 @@ mod tests {
         ] {
             let mut incomplete = settings.clone();
             incomplete.as_object_mut().unwrap().remove(field);
-            assert!(serde_json::from_value::<Settings>(incomplete).is_err());
+            assert!(Settings::from_json(&incomplete.to_string()).is_err());
         }
     }
 
@@ -177,12 +171,13 @@ mod tests {
         let settings = identity_settings();
         let mut version = settings.clone();
         version.version = 2;
-        assert!(version.validate().is_err());
+        assert!(version.to_json().is_err());
+        assert!(Settings::from_json(&serde_json::to_string(&version).unwrap()).is_err());
         let mut unknown = serde_json::to_value(settings).unwrap();
         unknown["curve_interpolation"] = serde_json::json!("linear");
-        assert!(serde_json::from_value::<Settings>(unknown.clone()).is_err());
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
         unknown["curve_interpolation"] = serde_json::json!("pchip_bezier");
         unknown["display_color_space"] = serde_json::json!("display_p3");
-        assert!(serde_json::from_value::<Settings>(unknown).is_err());
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
     }
 }

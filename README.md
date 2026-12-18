@@ -1,6 +1,6 @@
 # CurveLab
 
-A Rust CLI for recovering editable RGB curves from film scanner DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits independent curves in ProPhoto RGB, and exports at the cropped scan's native resolution. The library exposes the same pipeline for a future image editor.
+A Rust CLI for recovering editable RGB curves from film scanner DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits independent curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped scan's native resolution. The library exposes the same pipeline for a future image editor.
 
 ## Build
 
@@ -26,10 +26,13 @@ The executable is `target/release/curvelab`. You can also install it with `cargo
 
 ```sh
 curvelab fit scan.dng reference.jpg --method optimize
-curvelab render scan.dng scan.curves.json -o photo.jpg
+curvelab render scan.dng -o photo.jpg
+curvelab inspect scan.dng
 ```
 
-The fit command creates `scan.curves.json` and `scan.matched.jpg`. Change the paths with `--curves` and `--output`. Existing output files require `--force`.
+The fit command updates `scan.dng` with the fitted settings and creates `scan.matched.jpg`. The render command reads the embedded settings directly from the DNG. Change the JPEG path with `--output`. Replacing existing embedded settings or output JPEGs requires `--force`.
+
+`inspect` prints the embedded JSON on standard output. To apply manually edited settings, use `curvelab set scan.dng --force` and provide valid version 1 JSON on standard input. This updates the DNG metadata; render again to create an updated JPEG.
 
 ### Curve fitting
 
@@ -51,7 +54,9 @@ curvelab fit scan.dng reference.jpg --rotation 0.35 --crop 0.04 0.12 0.90 0.94
 
 Use `--no-align` for the whole scan. `--trim` excludes a fraction from each edge during fitting, from both images for paired and optimization mode and the scan for histogram mode. The saved geometry determines the actual output crop.
 
-## Curve file
+## Embedded settings
+
+CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the scanner samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
 The JSON holds exactly nine fields. Version 1 requires the interpolation method, display color space, geometry, working-space transform and three RGB curves. The display color space defines the space used for matching the reference and encoding the rendered image.
 
@@ -84,7 +89,7 @@ Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly in
 
 ## Limitations
 
-- Designed for 9–16-bit unsigned RGB and LinearRaw scanner DNGs in classic TIFF containers. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. Camera profiles, development metadata and EXIF orientation in the DNG are ignored. Camera mosaic DNGs require demosaicing and are unsupported.
+- Designed for 9–16-bit unsigned RGB and LinearRaw scanner DNGs in classic TIFF containers. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing and are unsupported.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Perspective changes or too few matching features may require manual geometry.
 - Global RGB curves approximate color transformations. Local edits or other adjustments in references can leave residual differences.
 
