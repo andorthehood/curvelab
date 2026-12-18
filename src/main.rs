@@ -9,13 +9,13 @@ use clap::{Args, Parser, Subcommand};
 use curvelab::{
     color::ColorTransform,
     embedded::{has_settings, read_settings, write_settings},
-    fitting::{FitMethod, fit_curves},
+    fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, FitMethod, fit_curves_with_tolerance},
     geometry::{apply_geometry, validate_geometry},
     jpeg::{load_reference, save_jpeg},
     registration::estimate_geometry,
     renderer::{render, render_curves},
     scan::load_dng,
-    settings::Settings,
+    settings::{CurveSet, Settings},
 };
 use image::RgbImage;
 use tempfile::NamedTempFile;
@@ -51,9 +51,12 @@ struct FitArgs {
     /// Number of initial fitted samples per curve.
     #[arg(long, default_value_t = 65)]
     points: usize,
-    /// Maximum saved anchors per channel (0 retains all points).
-    #[arg(long, default_value_t = 6)]
-    max_control_points: usize,
+    /// Optional maximum saved anchors per channel (0 retains all sampled points).
+    #[arg(long)]
+    max_control_points: Option<usize>,
+    /// Maximum absolute RGB channel difference in the fitting preview (0–255).
+    #[arg(long, default_value_t = DEFAULT_CONTROL_POINT_TOLERANCE)]
+    control_point_tolerance: u8,
     /// Fraction to exclude from scan edges during fitting.
     #[arg(long, default_value_t = 0.0)]
     trim: f64,
@@ -182,7 +185,7 @@ fn fit_image(args: FitArgs) -> Result<()> {
         "--points must be between 2 and 1024"
     );
     ensure!(
-        args.max_control_points != 1,
+        args.max_control_points != Some(1),
         "--max-control-points must be 0 or at least 2"
     );
     ensure!(
@@ -226,13 +229,14 @@ fn fit_image(args: FitArgs) -> Result<()> {
     } else {
         FitMethod::Paired
     });
-    let curves = fit_curves(
+    let curves = fit_curves_with_tolerance(
         &scan,
         &reference,
         args.points,
         args.trim,
         args.max_control_points,
         method,
+        args.control_point_tolerance,
     )?;
     let settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
     let image = render_curves(&scan, &settings)?;
@@ -250,6 +254,15 @@ fn fit_image(args: FitArgs) -> Result<()> {
         }
     );
     println!("Working space: ProPhoto RGB");
+    match &settings.curves {
+        CurveSet::Rgb { red, green, blue } => println!(
+            "Control points: red {}, green {}, blue {}",
+            red.len(),
+            green.len(),
+            blue.len()
+        ),
+        CurveSet::Monochrome { gray } => println!("Control points: gray {}", gray.len()),
+    }
     println!("Settings embedded in: {}", args.dng.display());
     println!(
         "JPEG: {} ({} × {})",
@@ -332,6 +345,36 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn fit_uses_adaptive_points_without_a_fixed_ceiling_by_default() {
+        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command");
+        };
+        assert_eq!(args.max_control_points, None);
+        assert_eq!(
+            args.control_point_tolerance,
+            DEFAULT_CONTROL_POINT_TOLERANCE
+        );
+
+        let cli = Cli::try_parse_from([
+            "curvelab",
+            "fit",
+            "scan.dng",
+            "reference.jpg",
+            "--max-control-points",
+            "12",
+            "--control-point-tolerance",
+            "8",
+        ])
+        .unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command");
+        };
+        assert_eq!(args.max_control_points, Some(12));
+        assert_eq!(args.control_point_tolerance, 8);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 const MAX_THUMBNAIL_EDGE: u32 = 800;
 const MAX_SAMPLES: usize = 12_000;
-const MAX_MOVABLE_ANCHORS: usize = 12;
+pub(super) const MAX_MOVABLE_ANCHORS: usize = 12;
 const SCORE_CHUNK_SIZE: usize = 512;
 
 const LMS: [[f64; 3]; 3] = [
@@ -208,7 +208,7 @@ pub(super) fn refine(
     curves: &mut Curves,
     trim: f64,
     transform: &PreparedTransform,
-) -> Result<()> {
+) -> Result<f64> {
     let (source, target_lab) = sample_rgb_pairs(scan, reference, trim, transform)?;
     let weights = hue_weights(&target_lab);
     let source: [Vec<f64>; 3] =
@@ -224,7 +224,7 @@ pub(super) fn refine_gray(
     curve: &mut Vec<Point>,
     trim: f64,
     transform: &PreparedTransform,
-) -> Result<()> {
+) -> Result<f64> {
     let (source, target) = sample_pairs(scan, reference, trim, |input, output| {
         (
             transform.to_working_gray(f64::from(input[0])),
@@ -246,7 +246,7 @@ fn refine_anchors<const N: usize>(
     source: &[Vec<f64>; N],
     transform: &PreparedTransform,
     score: impl Fn(&[Vec<f64>; N]) -> f64,
-) -> Result<()> {
+) -> Result<f64> {
     for curve in curves.iter() {
         ensure!(
             curve
@@ -350,7 +350,7 @@ fn refine_anchors<const N: usize>(
             }
         }
     }
-    Ok(())
+    Ok(best)
 }
 
 #[cfg(test)]
