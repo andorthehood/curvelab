@@ -1,6 +1,7 @@
 //! Explicitly stored working-space transform from normalized scanner RGB.
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 type Matrix = [[f64; 3]; 3];
@@ -38,6 +39,16 @@ impl ColorTransform {
         }
     }
 
+    pub(crate) fn validate_neutral_axis(&self) -> Result<()> {
+        ensure!(
+            self.matrix
+                .iter()
+                .all(|row| (row.iter().sum::<f64>() - 1.0).abs() <= 1e-12),
+            "Monochrome curves require a working-space matrix that preserves neutral gray"
+        );
+        Ok(())
+    }
+
     pub fn prepare(&self) -> Result<PreparedTransform> {
         ensure!(
             self.matrix.iter().flatten().all(|value| value.is_finite()),
@@ -71,6 +82,30 @@ impl ColorTransform {
             linear_scale: self.linear_scale,
         })
     }
+}
+
+pub(crate) fn is_monochrome<T: PartialEq + Sync>(samples: &[T]) -> bool {
+    samples
+        .par_chunks_exact(3)
+        .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2])
+}
+
+fn srgb_decode(component: f64) -> f64 {
+    let value = component.clamp(0.0, 1.0);
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_encode(value: f64) -> f64 {
+    let encoded = if value <= 0.0031308 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    encoded.clamp(0.0, 1.0)
 }
 
 fn multiply(matrix: &Matrix, value: [f64; 3]) -> [f64; 3] {
@@ -165,27 +200,31 @@ pub struct PreparedTransform {
 impl PreparedTransform {
     /// Convert normalized linear scanner RGB to gamma-encoded working coordinates.
     pub fn to_working_rgb(&self, linear_rgb: [f64; 3]) -> [f64; 3] {
-        multiply(&self.matrix, linear_rgb).map(|component| {
-            let value = component.clamp(0.0, 1.0);
-            if value <= self.linear_threshold {
-                value * self.linear_scale
-            } else {
-                value.powf(self.inverse_gamma)
-            }
-        })
+        multiply(&self.matrix, linear_rgb).map(|component| self.to_working_gray(component))
     }
 
     /// Decode display-encoded sRGB and convert to working coordinates.
     pub fn reference_to_working(&self, reference: [f64; 3]) -> [f64; 3] {
-        let linear = reference.map(|component| {
-            let value = component.clamp(0.0, 1.0);
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        });
-        self.to_working_rgb(linear)
+        self.to_working_rgb(reference.map(srgb_decode))
+    }
+
+    /// Encode a neutral linear intensity in the working space. On the gray
+    /// axis a neutral-preserving RGB matrix reduces to the identity.
+    pub fn to_working_gray(&self, component: f64) -> f64 {
+        let value = component.clamp(0.0, 1.0);
+        if value <= self.linear_threshold {
+            value * self.linear_scale
+        } else {
+            value.powf(self.inverse_gamma)
+        }
+    }
+
+    pub fn reference_gray_to_working(&self, reference: f64) -> f64 {
+        self.to_working_gray(srgb_decode(reference))
+    }
+
+    pub fn from_working_gray(&self, encoded: f64) -> f64 {
+        srgb_encode(self.decode_working(encoded))
     }
 
     pub(crate) fn decode_working(&self, component: f64) -> f64 {
@@ -208,14 +247,7 @@ impl PreparedTransform {
 
     /// Convert gamma-encoded working coordinates to display-encoded sRGB.
     pub fn from_working_rgb(&self, encoded: [f64; 3]) -> [f64; 3] {
-        self.from_working_linear_rgb(encoded).map(|value| {
-            let encoded = if value <= 0.0031308 {
-                12.92 * value
-            } else {
-                1.055 * value.powf(1.0 / 2.4) - 0.055
-            };
-            encoded.clamp(0.0, 1.0)
-        })
+        self.from_working_linear_rgb(encoded).map(srgb_encode)
     }
 }
 
