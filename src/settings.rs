@@ -1,4 +1,4 @@
-//! Self-contained geometry, clone spots, color transform and editable RGB curves.
+//! Self-contained geometry, retouch operations, color transform and editable RGB curves.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,45 +32,95 @@ pub enum CurveSet {
     },
 }
 
-/// An elliptical clone spot in the uncropped, stored scanner pixel space.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetouchMode {
+    Clone,
+    Heal,
+}
+
+/// Destination geometry in the uncropped, stored scanner pixel space.
+/// Radii are measured relative to the longest scanner image edge.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RetouchMask {
+    Ellipse {
+        destination: [f64; 2],
+        radius: [f64; 2],
+    },
+    Brush {
+        /// Raw image positions of the brush dabs, in drawing order.
+        dabs: Vec<[f64; 2]>,
+        radius: f64,
+    },
+}
+
+/// A donor-guided retouch spot applied before crop and tone curves.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CloneSpot {
-    /// Normalized source center, measured across the decoded scanner image.
+pub struct RetouchSpot {
+    pub mode: RetouchMode,
+    /// Normalized source position corresponding to the ellipse center or first brush dab.
     pub source: [f64; 2],
-    /// Normalized destination center, measured across the decoded scanner image.
-    pub destination: [f64; 2],
-    /// Horizontal and vertical radii as fractions of the image's longest edge.
-    pub radius: [f64; 2],
+    pub mask: RetouchMask,
     /// Fraction of each radius occupied by the feathered edge.
     pub feather: f64,
-    /// Maximum opacity of the cloned pixels.
+    /// Maximum opacity of the retouched pixels.
     pub opacity: f64,
 }
 
-impl CloneSpot {
+fn normalized_coordinate(position: [f64; 2]) -> bool {
+    position
+        .iter()
+        .all(|coordinate| (0.0..=1.0).contains(coordinate))
+}
+
+fn normalized_radius(radius: f64) -> bool {
+    radius > 0.0 && radius <= 1.0
+}
+
+impl RetouchSpot {
     pub fn validate(&self) -> Result<()> {
-        for (name, center) in [("source", self.source), ("destination", self.destination)] {
-            ensure!(
-                center
-                    .iter()
-                    .all(|coordinate| (0.0..=1.0).contains(coordinate)),
-                "Clone {name} coordinates must be finite and between 0 and 1"
-            );
+        ensure!(
+            normalized_coordinate(self.source),
+            "Retouch source coordinates must be finite and between 0 and 1"
+        );
+        match &self.mask {
+            RetouchMask::Ellipse {
+                destination,
+                radius,
+            } => {
+                ensure!(
+                    normalized_coordinate(*destination),
+                    "Retouch destination coordinates must be finite and between 0 and 1"
+                );
+                ensure!(
+                    radius.iter().copied().all(normalized_radius),
+                    "Retouch radii must be finite, positive and at most 1"
+                );
+            }
+            RetouchMask::Brush { dabs, radius } => {
+                ensure!(
+                    !dabs.is_empty(),
+                    "Retouch brush must contain at least one dab"
+                );
+                ensure!(
+                    dabs.iter().copied().all(normalized_coordinate),
+                    "Retouch dab coordinates must be finite and between 0 and 1"
+                );
+                ensure!(
+                    normalized_radius(*radius),
+                    "Retouch brush radius must be finite, positive and at most 1"
+                );
+            }
         }
         ensure!(
-            self.radius
-                .iter()
-                .all(|radius| *radius > 0.0 && *radius <= 1.0),
-            "Clone radii must be finite, positive and at most 1"
-        );
-        ensure!(
             (0.0..=1.0).contains(&self.feather),
-            "Clone feather must be finite and between 0 and 1"
+            "Retouch feather must be finite and between 0 and 1"
         );
         ensure!(
             (0.0..=1.0).contains(&self.opacity),
-            "Clone opacity must be finite and between 0 and 1"
+            "Retouch opacity must be finite and between 0 and 1"
         );
         Ok(())
     }
@@ -86,7 +136,7 @@ pub struct Settings {
     pub crop: [f64; 4],
     pub color_transform: ColorTransform,
     pub curves: CurveSet,
-    pub clones: Vec<CloneSpot>,
+    pub retouches: Vec<RetouchSpot>,
 }
 
 impl Settings {
@@ -104,7 +154,7 @@ impl Settings {
             crop,
             color_transform,
             curves,
-            clones: Vec::new(),
+            retouches: Vec::new(),
         }
     }
 
@@ -132,9 +182,9 @@ impl Settings {
                 PreparedBezier::new(gray).context("Invalid gray curve")?;
             }
         }
-        for (index, spot) in self.clones.iter().enumerate() {
+        for (index, spot) in self.retouches.iter().enumerate() {
             spot.validate()
-                .with_context(|| format!("Invalid clone spot {}", index + 1))?;
+                .with_context(|| format!("Invalid retouch spot {}", index + 1))?;
         }
         Ok(())
     }
@@ -194,13 +244,29 @@ mod tests {
         )
     }
 
-    fn clone_spot() -> CloneSpot {
-        CloneSpot {
+    fn clone_spot() -> RetouchSpot {
+        RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [0.12345678901234567, 1.0],
-            destination: [0.0, 0.75],
-            radius: [0.020158, 0.030375],
+            mask: RetouchMask::Ellipse {
+                destination: [0.0, 0.75],
+                radius: [0.020158, 0.030375],
+            },
             feather: 0.25,
             opacity: 1.0,
+        }
+    }
+
+    fn brush_heal() -> RetouchSpot {
+        RetouchSpot {
+            mode: RetouchMode::Heal,
+            source: [0.2, 0.3],
+            mask: RetouchMask::Brush {
+                dabs: vec![[0.4, 0.5], [0.41, 0.51]],
+                radius: 0.02,
+            },
+            feather: 0.3,
+            opacity: 0.8,
         }
     }
 
@@ -224,52 +290,89 @@ mod tests {
         assert_eq!(value["curve_interpolation"], "pchip_bezier");
         assert_eq!(value["display_color_space"], "srgb");
         assert_eq!(value["curves"]["mode"], "rgb");
-        assert_eq!(value["clones"], serde_json::json!([]));
+        assert_eq!(value["retouches"], serde_json::json!([]));
         assert_eq!(decoded, settings);
     }
 
     #[test]
-    fn clone_spots_round_trip_with_compact_coordinates() {
+    fn ordered_clone_and_heal_spots_round_trip_with_compact_coordinates() {
         let mut settings = identity_settings();
-        settings.clones.push(clone_spot());
+        settings.retouches = vec![brush_heal(), clone_spot(), brush_heal()];
         let json = settings.to_json().unwrap();
         assert!(json.contains("\"destination\": [0.0, 0.75]"));
         assert!(json.contains("\"radius\": [0.020158, 0.030375]"));
+        assert!(json.contains("[0.41, 0.51]"));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["retouches"][0]["mode"], "heal");
+        assert_eq!(value["retouches"][0]["mask"]["shape"], "brush");
+        assert_eq!(value["retouches"][1]["mode"], "clone");
+        assert_eq!(value["retouches"][1]["mask"]["shape"], "ellipse");
+        assert_eq!(value["retouches"][2]["mode"], "heal");
         assert_eq!(Settings::from_json(&json).unwrap(), settings);
     }
 
     #[test]
-    fn rejects_invalid_clone_spot_values() {
+    fn rejects_invalid_retouch_values() {
         let valid = clone_spot();
         valid.validate().unwrap();
         for spot in [
-            CloneSpot {
+            RetouchSpot {
                 source: [-0.01, 0.5],
                 ..valid.clone()
             },
-            CloneSpot {
-                destination: [0.5, 1.01],
+            RetouchSpot {
+                mask: RetouchMask::Ellipse {
+                    destination: [0.5, 1.01],
+                    radius: [0.1; 2],
+                },
                 ..valid.clone()
             },
-            CloneSpot {
-                radius: [0.0, 0.1],
+            RetouchSpot {
+                mask: RetouchMask::Ellipse {
+                    destination: [0.5; 2],
+                    radius: [0.0, 0.1],
+                },
                 ..valid.clone()
             },
-            CloneSpot {
-                radius: [0.1, 1.01],
+            RetouchSpot {
+                mask: RetouchMask::Ellipse {
+                    destination: [0.5; 2],
+                    radius: [0.1, 1.01],
+                },
                 ..valid.clone()
             },
-            CloneSpot {
+            RetouchSpot {
                 feather: f64::NAN,
                 ..valid.clone()
             },
-            CloneSpot {
+            RetouchSpot {
                 opacity: f64::INFINITY,
                 ..valid.clone()
             },
+            RetouchSpot {
+                mask: RetouchMask::Brush {
+                    dabs: Vec::new(),
+                    radius: 0.02,
+                },
+                ..brush_heal()
+            },
+            RetouchSpot {
+                mask: RetouchMask::Brush {
+                    dabs: vec![[0.4, f64::NAN]],
+                    radius: 0.02,
+                },
+                ..brush_heal()
+            },
+            RetouchSpot {
+                mask: RetouchMask::Brush {
+                    dabs: vec![[0.4, 0.5]],
+                    radius: 0.0,
+                },
+                ..brush_heal()
+            },
         ] {
             let mut settings = identity_settings();
-            settings.clones = vec![spot.clone()];
+            settings.retouches = vec![spot.clone()];
             assert!(spot.validate().is_err());
             assert!(settings.validate().is_err());
             assert!(settings.to_json().is_err());
@@ -277,20 +380,31 @@ mod tests {
     }
 
     #[test]
-    fn clone_spots_require_every_field_and_reject_unknown_fields() {
+    fn retouches_require_every_field_and_reject_unknown_fields() {
         let mut settings = identity_settings();
-        settings.clones.push(clone_spot());
+        settings.retouches.push(clone_spot());
         let value = serde_json::to_value(settings).unwrap();
-        for field in ["source", "destination", "radius", "feather", "opacity"] {
+        for field in ["mode", "source", "mask", "feather", "opacity"] {
             let mut incomplete = value.clone();
-            incomplete["clones"][0]
+            incomplete["retouches"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(Settings::from_json(&incomplete.to_string()).is_err());
+        }
+        for field in ["shape", "destination", "radius"] {
+            let mut incomplete = value.clone();
+            incomplete["retouches"][0]["mask"]
                 .as_object_mut()
                 .unwrap()
                 .remove(field);
             assert!(Settings::from_json(&incomplete.to_string()).is_err());
         }
         let mut unknown = value.clone();
-        unknown["clones"][0]["transform"] = serde_json::json!("unsupported");
+        unknown["retouches"][0]["transform"] = serde_json::json!("unsupported");
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
+        let mut unknown = value.clone();
+        unknown["retouches"][0]["mask"]["transform"] = serde_json::json!("unsupported");
         assert!(Settings::from_json(&unknown.to_string()).is_err());
     }
 
@@ -306,7 +420,7 @@ mod tests {
             "display_color_space",
             "color_transform",
             "curves",
-            "clones",
+            "retouches",
         ] {
             let mut incomplete = settings.clone();
             incomplete.as_object_mut().unwrap().remove(field);

@@ -567,70 +567,187 @@ mod tests {
 
     #[test]
     fn migrates_clones_atomically_and_preserves_other_settings_and_adobe_xmp() {
-        use crate::{lightroom::migrate_clones, settings::CloneSpot};
+        use crate::{
+            lightroom::migrate_lightroom_retouching,
+            settings::{RetouchMask, RetouchMode, RetouchSpot},
+        };
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
-        let adobe = r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:RetouchAreas><rdf:Seq><rdf:li crs:SpotType="heal"/><rdf:li><rdf:Description crs:SpotType="clone" crs:SourceX="0.75" crs:OffsetY="0.5" crs:Opacity="1" crs:Feather="0"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.25" crs:Y="0.5" crs:SizeX="0.1" crs:SizeY="0.1" crs:Alpha="0"/></rdf:Seq></crs:Masks></rdf:Description></rdf:li></rdf:Seq></crs:RetouchAreas></rdf:Description>"#;
+        let adobe = r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:RetouchAreas><rdf:Seq><rdf:li crs:SpotType="heal_patchmatch"/><rdf:li><rdf:Description crs:SpotType="clone" crs:SourceX="0.75" crs:OffsetY="0.5" crs:Opacity="1" crs:Feather="0"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.25" crs:Y="0.5" crs:SizeX="0.1" crs:SizeY="0.1" crs:Alpha="0"/></rdf:Seq></crs:Masks></rdf:Description></rdf:li></rdf:Seq></crs:RetouchAreas></rdf:Description>"#;
         let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
         fixture(&path, Some(xmp.as_bytes()));
         let raw_pixels = load_dng(&path).unwrap();
         let original = fs::read(&path).unwrap();
-        assert!(migrate_clones(&path, false).is_err());
+        assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
 
         let mut expected = settings(1.0);
         write_settings(&path, &expected, false).unwrap();
-        expected.clones.push(CloneSpot {
+        expected.retouches.push(RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [0.75, 0.5],
-            destination: [0.25, 0.5],
-            radius: [0.1; 2],
+            mask: RetouchMask::Ellipse {
+                destination: [0.25, 0.5],
+                radius: [0.1; 2],
+            },
             feather: 0.0,
             opacity: 1.0,
         });
-        let result = migrate_clones(&path, false).unwrap();
+        let result = migrate_lightroom_retouching(&path, false).unwrap();
         assert!(result.updated);
-        assert_eq!(result.imported, 1);
-        assert_eq!(result.skipped_non_clone, 1);
+        assert_eq!(result.imported_clones, 1);
+        assert_eq!(result.imported_heals, 0);
+        assert_eq!(result.skipped_other, 1);
         assert_eq!(read_settings(&path).unwrap(), expected);
         assert_eq!(load_dng(&path).unwrap(), raw_pixels);
         let migrated = fs::read(&path).unwrap();
-        assert!(!migrate_clones(&path, false).unwrap().updated);
+        assert!(!migrate_lightroom_retouching(&path, false).unwrap().updated);
         assert_eq!(fs::read(&path).unwrap(), migrated);
 
         let mut manual = expected.clone();
-        manual.clones[0].radius = [0.2; 2];
+        manual.retouches[0].mask = RetouchMask::Ellipse {
+            destination: [0.25, 0.5],
+            radius: [0.2; 2],
+        };
         write_settings(&path, &manual, true).unwrap();
         let unchanged = fs::read(&path).unwrap();
-        assert!(migrate_clones(&path, false).is_err());
+        assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), unchanged);
-        assert!(migrate_clones(&path, true).unwrap().updated);
+        assert!(migrate_lightroom_retouching(&path, true).unwrap().updated);
         assert_eq!(read_settings(&path).unwrap(), expected);
         let (_, text) = Encoding::decode(&read_packet(&path).unwrap().unwrap()).unwrap();
         assert!(text.contains(adobe));
     }
 
     #[test]
-    fn migration_without_lightroom_clones_preserves_manual_clones_even_when_forced() {
-        use crate::{lightroom::migrate_clones, settings::CloneSpot};
+    fn migration_without_lightroom_retouching_preserves_manual_spots_even_when_forced() {
+        use crate::{
+            lightroom::migrate_lightroom_retouching,
+            settings::{RetouchMask, RetouchMode, RetouchSpot},
+        };
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
         fixture(&path, None);
         let mut expected = settings(1.0);
-        expected.clones.push(CloneSpot {
+        expected.retouches.push(RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [0.75, 0.5],
-            destination: [0.25, 0.5],
-            radius: [0.1; 2],
+            mask: RetouchMask::Ellipse {
+                destination: [0.25, 0.5],
+                radius: [0.1; 2],
+            },
             feather: 0.0,
             opacity: 1.0,
         });
+        expected.retouches.push(RetouchSpot {
+            mode: RetouchMode::Heal,
+            ..expected.retouches[0].clone()
+        });
         write_settings(&path, &expected, false).unwrap();
         let before = fs::read(&path).unwrap();
-        let result = migrate_clones(&path, true).unwrap();
-        assert_eq!(result.imported, 0);
+        let result = migrate_lightroom_retouching(&path, true).unwrap();
+        assert_eq!(result.imported_clones, 0);
+        assert_eq!(result.imported_heals, 0);
         assert!(!result.updated);
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn migrates_mixed_retouching_in_source_order_and_replaces_atomically() {
+        use crate::{
+            lightroom::migrate_lightroom_retouching,
+            settings::{RetouchMask, RetouchMode, RetouchSpot},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scan.dng");
+        let adobe = r#"<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"><crs:RetouchAreas><rdf:Seq>
+          <rdf:li crs:SpotType="heal" crs:SourceX="0.75" crs:OffsetY="0.5" crs:Opacity="1" crs:Feather="0.1"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Paint" crs:Radius="0.05" crs:Flow="1"><crs:Dabs><rdf:Seq><rdf:li>d 0.25 0.5</rdf:li><rdf:li>d 0.35 0.5</rdf:li></rdf:Seq></crs:Dabs></rdf:li></rdf:Seq></crs:Masks></rdf:li>
+          <rdf:li crs:SpotType="clone" crs:SourceX="0.75" crs:OffsetY="0.6" crs:Opacity="1" crs:Feather="0"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.25" crs:Y="0.6" crs:SizeX="0.1" crs:SizeY="0.1"/></rdf:Seq></crs:Masks></rdf:li>
+          <rdf:li crs:SpotType="heal_patchmatch"/>
+          <rdf:li crs:SpotType="heal" crs:SourceX="0.7" crs:OffsetY="0.3" crs:Opacity="1" crs:Feather="0"><crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.2" crs:Y="0.3" crs:SizeX="0.01" crs:SizeY="0.01" crs:PerimeterValue="1"/></rdf:Seq></crs:Masks></rdf:li>
+        </rdf:Seq></crs:RetouchAreas></rdf:Description>"#;
+        let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
+        fixture(&path, Some(xmp.as_bytes()));
+        let raw_pixels = load_dng(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(migrate_lightroom_retouching(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut expected = settings(1.0);
+        // A differing manual heal is already present. The existing list
+        // must not change until the replacement decision has succeeded.
+        let manual_heal = RetouchSpot {
+            mode: RetouchMode::Heal,
+            source: [0.75, 0.5],
+            mask: RetouchMask::Ellipse {
+                destination: [0.25, 0.5],
+                radius: [0.1; 2],
+            },
+            feather: 0.0,
+            opacity: 1.0,
+        };
+        expected.retouches.push(manual_heal);
+        write_settings(&path, &expected, false).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(migrate_lightroom_retouching(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        expected.retouches = vec![
+            RetouchSpot {
+                mode: RetouchMode::Heal,
+                source: [0.75, 0.5],
+                mask: RetouchMask::Brush {
+                    dabs: vec![[0.25, 0.5], [0.35, 0.5]],
+                    radius: 0.05,
+                },
+                feather: 0.1,
+                opacity: 1.0,
+            },
+            RetouchSpot {
+                mode: RetouchMode::Clone,
+                source: [0.75, 0.6],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.25, 0.6],
+                    radius: [0.1; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            },
+            RetouchSpot {
+                mode: RetouchMode::Heal,
+                source: [0.7, 0.3],
+                mask: RetouchMask::Ellipse {
+                    destination: [0.2, 0.3],
+                    radius: [0.01; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            },
+        ];
+
+        let result = migrate_lightroom_retouching(&path, true).unwrap();
+        assert!(result.updated);
+        assert_eq!(result.imported_clones, 1);
+        assert_eq!(result.imported_heals, 2);
+        assert_eq!(result.skipped_other, 1);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        let migrated = fs::read(&path).unwrap();
+        assert!(!migrate_lightroom_retouching(&path, false).unwrap().updated);
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+
+        let mut manual = expected.clone();
+        manual.retouches.swap(0, 1);
+        write_settings(&path, &manual, true).unwrap();
+        let unchanged = fs::read(&path).unwrap();
+        assert!(migrate_lightroom_retouching(&path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), unchanged);
+        assert!(migrate_lightroom_retouching(&path, true).unwrap().updated);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        assert_eq!(load_dng(&path).unwrap(), raw_pixels);
+        let (_, text) = Encoding::decode(&read_packet(&path).unwrap().unwrap()).unwrap();
+        assert!(text.contains(adobe));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Render native-resolution scan pixels with their saved geometry and curves.
+//! Render native-resolution scan pixels with saved retouch operations, geometry and curves.
 
 use anyhow::{Context, Result, ensure};
 use image::{Rgb32FImage, RgbImage};
@@ -6,9 +6,9 @@ use rayon::prelude::*;
 
 use crate::{
     bezier::PreparedBezier,
-    clones::apply_clones,
     color::is_monochrome,
     geometry::apply_geometry,
+    retouch::apply_retouches,
     settings::{CurveInterpolation, CurveSet, DisplayColorSpace, Settings},
 };
 
@@ -68,13 +68,13 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
         .context("Invalid rendered image dimensions")
 }
 
-/// Apply clone spots to the original scan, then geometry and color or monochrome curves.
+/// Apply retouch operations in saved order, then geometry and color or monochrome curves.
 pub fn render(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
-    let cropped = if settings.clones.is_empty() {
+    let cropped = if settings.retouches.is_empty() {
         apply_geometry(scan, settings.rotation, settings.crop)?
     } else {
         let mut retouched = scan.clone();
-        apply_clones(&mut retouched, &settings.clones)?;
+        apply_retouches(&mut retouched, &settings.retouches)?;
         apply_geometry(&retouched, settings.rotation, settings.crop)?
     };
     render_curves(&cropped, settings)
@@ -84,7 +84,7 @@ pub fn render(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
 mod tests {
     use super::*;
     use crate::color::ColorTransform;
-    use crate::settings::CloneSpot;
+    use crate::settings::{RetouchMask, RetouchMode, RetouchSpot};
     use image::Rgb;
 
     #[test]
@@ -154,10 +154,13 @@ mod tests {
         let full = render(&scan, &settings).unwrap();
         settings.crop = [0.0, 0.0, 1.0, 0.5];
         let before = render(&scan, &settings).unwrap();
-        settings.clones.push(CloneSpot {
+        settings.retouches.push(RetouchSpot {
+            mode: RetouchMode::Clone,
             source: [1.5 / 6.0, 1.5 / 4.0],
-            destination: [4.5 / 6.0, 1.5 / 4.0],
-            radius: [0.4 / 6.0; 2],
+            mask: RetouchMask::Ellipse {
+                destination: [4.5 / 6.0, 1.5 / 4.0],
+                radius: [0.4 / 6.0; 2],
+            },
             feather: 0.0,
             opacity: 1.0,
         });
@@ -167,6 +170,60 @@ mod tests {
         assert_eq!(after.get_pixel(1, 1), full.get_pixel(1, 4));
         assert_ne!(after.get_pixel(1, 1), before.get_pixel(1, 1));
         assert_eq!(after.get_pixel(2, 1), before.get_pixel(2, 1));
+        assert!(is_monochrome(after.as_raw()));
+    }
+
+    #[test]
+    fn healing_uses_earlier_clone_before_the_crop() {
+        let scan = Rgb32FImage::from_fn(16, 8, |x, y| {
+            let value = if x == 1 && y == 3 {
+                0.4
+            } else if x < 8 {
+                0.2
+            } else {
+                0.6
+            };
+            Rgb([value; 3])
+        });
+        let mut settings = Settings::new(
+            0.0,
+            [0.5, 0.0, 1.0, 1.0],
+            ColorTransform::prophoto(),
+            CurveSet::Monochrome {
+                gray: vec![[0.0, 0.0], [1.0, 1.0]],
+            },
+        );
+        let before = render(&scan, &settings).unwrap();
+        settings.retouches.push(RetouchSpot {
+            mode: RetouchMode::Heal,
+            source: [4.5 / 16.0, 3.5 / 8.0],
+            mask: RetouchMask::Ellipse {
+                destination: [12.5 / 16.0, 3.5 / 8.0],
+                radius: [1.5 / 16.0; 2],
+            },
+            feather: 0.0,
+            opacity: 1.0,
+        });
+        let heal_without_clone = render(&scan, &settings).unwrap();
+        assert_eq!(heal_without_clone, before);
+        settings.retouches.insert(
+            0,
+            RetouchSpot {
+                mode: RetouchMode::Clone,
+                source: [1.5 / 16.0, 3.5 / 8.0],
+                mask: RetouchMask::Ellipse {
+                    destination: [4.5 / 16.0, 3.5 / 8.0],
+                    radius: [0.4 / 16.0; 2],
+                },
+                feather: 0.0,
+                opacity: 1.0,
+            },
+        );
+        let after = render(&scan, &settings).unwrap();
+        // Both donors and the clone destination are outside the final crop;
+        // the healed destination carries texture from the earlier clone.
+        assert!(after.get_pixel(4, 3)[0] > before.get_pixel(4, 3)[0]);
+        assert_eq!(after.get_pixel(6, 3), before.get_pixel(6, 3));
         assert!(is_monochrome(after.as_raw()));
     }
 }
