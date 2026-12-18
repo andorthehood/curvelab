@@ -33,7 +33,7 @@ enum Command {
     Inspect(InspectArgs),
     /// Write settings from JSON on standard input into a DNG.
     Set(SetArgs),
-    /// Import Lightroom clones, heals and generated removals into the embedded CurveLab settings.
+    /// Import Lightroom clones, heals and removal patches into the embedded CurveLab settings.
     MigrateLightroomRetouching(MigrateLightroomRetouchingArgs),
 }
 

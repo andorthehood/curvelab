@@ -6,8 +6,8 @@ use anyhow::{Context, Result, ensure};
 use image::{Rgb, Rgb32FImage, imageops};
 
 use crate::{
-    generated_patch::apply_generated_patch,
     heal::heal_patch,
+    saved_patch::apply_saved_patch,
     settings::{RetouchMask, RetouchMode, RetouchOperation, RetouchSpot},
 };
 
@@ -63,37 +63,79 @@ fn bounds(center: [f64; 2], radii: [f64; 2], width: u32, height: u32) -> [u32; 4
     ]
 }
 
+/// A normalized retouch mask expressed in scanner pixel coordinates.
+pub(crate) struct RasterMask {
+    centers: Vec<[f64; 2]>,
+    radii: [f64; 2],
+}
+
+impl RasterMask {
+    pub(crate) fn new(mask: &RetouchMask, width: u32, height: u32) -> Self {
+        let (w, h) = (f64::from(width), f64::from(height));
+        let long_edge = w.max(h);
+        let to_pixels = |point: [f64; 2]| [point[0] * w, point[1] * h];
+        let (centers, radii) = match mask {
+            RetouchMask::Ellipse {
+                destination,
+                radius,
+            } => (vec![to_pixels(*destination)], radius.map(|r| r * long_edge)),
+            RetouchMask::Brush { dabs, radius } => (
+                dabs.iter().copied().map(to_pixels).collect(),
+                [radius * long_edge; 2],
+            ),
+        };
+        Self { centers, radii }
+    }
+
+    /// Rasterize into a target rectangle (exclusive right and bottom bounds).
+    /// Overlapping dabs union their masks; opacity is applied once.
+    pub(crate) fn weights(&self, target: [u32; 4], feather: f64, opacity: f64) -> Vec<f64> {
+        let [left, top, right, bottom] = target;
+        let patch_width = right - left;
+        let patch_height = bottom - top;
+        let mut alpha = vec![0.0f64; patch_width as usize * patch_height as usize];
+        let [rx, ry] = self.radii;
+
+        // Fill each dab's clipped rectangle instead of traversing the whole
+        // target for each dab.
+        for &[cx, cy] in &self.centers {
+            let [l, t, r, b] = bounds([cx, cy], self.radii, right, bottom);
+            for y in t.max(top)..b {
+                for x in l.max(left)..r {
+                    let px = f64::from(x) + 0.5;
+                    let py = f64::from(y) + 0.5;
+                    let distance = ((px - cx) / rx).hypot((py - cy) / ry);
+                    let weight = opacity * mask_weight(distance, feather);
+                    let i = (y - top) as usize * patch_width as usize + (x - left) as usize;
+                    alpha[i] = alpha[i].max(weight);
+                }
+            }
+        }
+        alpha
+    }
+}
+
 fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode) -> Result<()> {
     if operation.opacity == 0.0 {
         return Ok(());
     }
     let (width, height) = scan.dimensions();
-    let (w, h) = (f64::from(width), f64::from(height));
-    let long_edge = w.max(h);
-    let to_pixels = |point: [f64; 2]| [point[0] * w, point[1] * h];
-    let (centers, radii) = match &operation.mask {
-        RetouchMask::Ellipse {
-            destination,
-            radius,
-        } => (vec![to_pixels(*destination)], radius.map(|r| r * long_edge)),
-        RetouchMask::Brush { dabs, radius } => (
-            dabs.iter().copied().map(to_pixels).collect(),
-            [radius * long_edge; 2],
-        ),
-    };
+    let mask = RasterMask::new(&operation.mask, width, height);
     // A brush's first dab corresponds to its donor anchor; every dab in the
     // stroke uses the same translation.
-    let [cx, cy] = centers[0];
-    let [source_x, source_y] = to_pixels(operation.source);
+    let [cx, cy] = mask.centers[0];
+    let [source_x, source_y] = [
+        operation.source[0] * f64::from(width),
+        operation.source[1] * f64::from(height),
+    ];
     let (dx, dy) = (source_x - cx, source_y - cy);
-    let [rx, ry] = radii;
 
     let mut left = width;
     let mut top = height;
     let mut right = 0;
     let mut bottom = 0;
-    for &center in &centers {
-        let [l, t, r, b] = bounds(center, radii, width, height);
+    for &center in &mask.centers {
+        let [l, t, r, b] = bounds(center, mask.radii, width, height);
         left = left.min(l);
         top = top.min(t);
         right = right.max(r);
@@ -110,23 +152,11 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode
     let patch_width = right - left;
     let patch_height = bottom - top;
     let index = |x: u32, y: u32| y as usize * patch_width as usize + x as usize;
-    let mut alpha = vec![0.0f64; patch_width as usize * patch_height as usize];
-
-    // Fill each dab's clipped rectangle rather than walking the whole patch
-    // per dab. Overlapping dabs union their masks; opacity is applied once.
-    for &[cx, cy] in &centers {
-        let [l, t, r, b] = bounds([cx, cy], radii, width, height);
-        for y in t..b {
-            for x in l..r {
-                let px = f64::from(x) + 0.5;
-                let py = f64::from(y) + 0.5;
-                let distance = ((px - cx) / rx).hypot((py - cy) / ry);
-                let weight = operation.opacity * mask_weight(distance, operation.feather);
-                let i = index(x - left, y - top);
-                alpha[i] = alpha[i].max(weight);
-            }
-        }
-    }
+    let mut alpha = mask.weights(
+        [left, top, right, bottom],
+        operation.feather,
+        operation.opacity,
+    );
 
     // Stage just this destination patch so donor samples are unaffected by
     // overlapping writes in the same operation. The next operation sees
@@ -180,8 +210,8 @@ pub(crate) fn apply_retouches(
             .validate()
             .with_context(|| format!("Invalid retouch operation {}", index + 1))?;
         ensure!(
-            !matches!(operation, RetouchOperation::Generated(_)) || source_dng.is_some(),
-            "Generated retouch operation {} requires the source DNG",
+            !matches!(operation, RetouchOperation::Patch(_)) || source_dng.is_some(),
+            "Saved patch retouch operation {} requires the source DNG",
             index + 1
         );
     }
@@ -193,9 +223,9 @@ pub(crate) fn apply_retouches(
         match operation {
             RetouchOperation::Clone(spot) => apply_spot(scan, spot, RetouchMode::Clone),
             RetouchOperation::Heal(spot) => apply_spot(scan, spot, RetouchMode::Heal),
-            RetouchOperation::Generated(patch) => apply_generated_patch(
+            RetouchOperation::Patch(patch) => apply_saved_patch(
                 scan,
-                source_dng.context("Generated retouch requires the source DNG")?,
+                source_dng.context("Saved patch retouch requires the source DNG")?,
                 patch,
             ),
         }
@@ -346,6 +376,24 @@ mod tests {
         let later = spot(&scan, [6.0, 1.0], [10.0, 1.0], 0.4);
         apply_retouches(&mut scan, &[RetouchOperation::Clone(later)], None).unwrap();
         assert_eq!(scan.get_pixel(10, 1), scan.get_pixel(6, 1));
+    }
+
+    #[test]
+    fn hard_brush_mask_is_clipped_to_the_saved_patch_rectangle() {
+        let mask = RasterMask::new(
+            &RetouchMask::Brush {
+                dabs: vec![center(1.0, 1.0, 8, 4), center(3.0, 1.0, 8, 4)],
+                radius: 1.2 / 8.0,
+            },
+            8,
+            4,
+        );
+        // The first dab's center lies outside the rectangle. Both dabs
+        // contribute where they intersect it, and shared pixels stay opaque.
+        assert_eq!(
+            mask.weights([2, 0, 6, 3], 0.0, 1.0),
+            [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        );
     }
 
     #[test]

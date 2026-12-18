@@ -37,13 +37,13 @@ The fit command updates `scan.dng` with the fitted settings and creates `scan.ma
 
 ### Lightroom retouching migration
 
-After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clones, heals and Firefly-generated removal patches from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
+After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
 
 The current version 1 settings require a `retouches` array. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates an empty retouch list, so rerun the migration after refitting a photo with Lightroom retouching.
 
-The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Generated removals reuse the selected replacement image and alpha mask stored in the DNG BigTable. Other operations, including local content-aware removals without a generated alpha mask, are reported and skipped. Unsupported classical retouch masks or missing generated patch data produce an error.
+The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Remove tool patches reuse the selected replacement image stored in the DNG BigTable. Generated removals reference their stored alpha image, and non-generative removals use the stored brush or ellipse geometry. Unsupported operations are reported and skipped. Invalid retouch masks or missing referenced patch data produce an error.
 
-The `render` command applies retouch operations in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones, heals and generated patches. A later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
+The `render` command applies retouch operations in their saved sequence on the decoded linear scanner pixels, before rotation, crop and tone curves. A common ordered list preserves dependencies between overlapping clones, heals and removal patches. A later operation sees the result of earlier operations. The importer retains the XMP sequence of all supported retouches. Adobe groups retouching before geometry and global adjustments in its [recommended editing order](https://helpx.adobe.com/camera-raw/desktop/ai-and-generative-features/ai-edit-status.html).
 
 Cloning copies translated donor pixels with bilinear interpolation. Healing transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both modes blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
 
@@ -159,13 +159,16 @@ A brush mask stores its drawn dabs in order as normalized positions and one radi
 
 The source coordinate corresponds to the ellipse center or the brush's first dab. The brush mask is the union of its feathered dabs. Healing uses CurveLab's harmonic approximation of classical healing; matching Adobe's proprietary implementation pixel for pixel is outside the stored metadata.
 
-A generated removal stores references to the original DNG image blocks and the parameters needed to composite them.
+A saved removal stores a reference to the original DNG replacement image and the parameters needed to composite it. For generated removals, the mask also refers to an embedded image.
 
 ```json
 {
-  "mode": "generated",
+  "mode": "patch",
   "patch_digest": "BD49DCE7621F13CA0F983E5CCE5716C7",
-  "mask_digest": "0F79552DC0A33B31E7DCDFA99A0153C8",
+  "mask": {
+    "kind": "embedded",
+    "digest": "0F79552DC0A33B31E7DCDFA99A0153C8"
+  },
   "target": [40, 43, 1360, 1684],
   "remap": [[0.028946364, 0.313939124], [0.008789197, 0.115907528], [0.004791333, 0.053604946]],
   "gamma": "srgb",
@@ -173,7 +176,22 @@ A generated removal stores references to the original DNG image blocks and the p
 }
 ```
 
-The digests identify the selected RGB patch and alpha mask in the DNG BigTable. Target bounds use uncropped scanner pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear scanner value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the stored mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
+Non-generative removals use the same `patch` mode with a geometric mask. The `geometry` object uses the same normalized ellipse or brush coordinates as clones and heals.
+
+```json
+{
+  "kind": "geometry",
+  "geometry": {
+    "shape": "ellipse",
+    "destination": [0.55139, 0.413757],
+    "radius": [0.001873, 0.001873]
+  }
+}
+```
+
+The non-generative patch pixels already incorporate edge feathering. Tests against saved Lightroom JPEGs showed better results when applying the patch within the original geometric mask and applying opacity once. The geometric mask uses the union of brush dabs or the ellipse, with no additional feathering.
+
+The digests identify the selected RGB patch and any embedded alpha mask in the DNG BigTable. Target bounds use uncropped scanner pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear scanner value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the selected mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
 
 ## Limitations
 

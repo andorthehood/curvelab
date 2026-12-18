@@ -17,15 +17,10 @@ pub(super) fn run(args: MigrateLightroomRetouchingArgs) -> Result<()> {
     let result = migrate_lightroom_retouching(&args.dng, args.force)?;
     println!("Lightroom clone spots: {}", result.imported_clones);
     println!("Lightroom heal spots: {}", result.imported_heals);
-    println!(
-        "Lightroom generated removals: {}",
-        result.imported_generated
-    );
+    println!("Lightroom removal patches: {}", result.imported_patches);
     if result.updated {
         println!("Retouch settings embedded in: {}", args.dng.display());
-    } else if result.imported_clones > 0
-        || result.imported_heals > 0
-        || result.imported_generated > 0
+    } else if result.imported_clones > 0 || result.imported_heals > 0 || result.imported_patches > 0
     {
         println!("Retouch settings are already up to date.");
     } else {
