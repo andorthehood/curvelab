@@ -23,6 +23,8 @@ const CALIBRATION_CONTROL_POINTS: usize = 6;
 // area-resampled sRGB previews used here. The default is the largest integer
 // strictly below that runtime boundary, independent of JPEG export quality.
 pub const DEFAULT_CONTROL_POINT_TOLERANCE: u8 = 12;
+/// Divide each image dimension by this factor for optimizer sampling.
+pub const DEFAULT_DOWNSAMPLE: f64 = 2.0;
 
 type Point = [f64; 2];
 type Curves = [Vec<Point>; 3];
@@ -54,12 +56,15 @@ pub fn fit_curves(
         max_control_points,
         method,
         DEFAULT_CONTROL_POINT_TOLERANCE,
+        DEFAULT_DOWNSAMPLE,
     )
 }
 
 /// Fit the fewest control points whose rendered preview remains within the
 /// given worst-channel tolerance of a higher-detail fit. An absent ceiling
 /// allows all sampled points; an explicit zero retains the dense curve.
+/// `downsample` divides the dimensions used for optimizer sampling; 1 uses
+/// native resolution.
 pub fn fit_curves_with_tolerance(
     scan: &Rgb32FImage,
     reference: &RgbImage,
@@ -68,6 +73,7 @@ pub fn fit_curves_with_tolerance(
     max_control_points: Option<usize>,
     method: FitMethod,
     tolerance: u8,
+    downsample: f64,
 ) -> Result<CurveSet> {
     ensure!(
         (2..=1024).contains(&points),
@@ -82,13 +88,29 @@ pub fn fit_curves_with_tolerance(
         "A curve requires at least two control points"
     );
     ensure!(
+        downsample.is_finite() && downsample >= 1.0,
+        "Downsample factor must be finite and at least 1"
+    );
+    ensure!(
         scan.width() > 0 && scan.height() > 0 && reference.width() > 0 && reference.height() > 0,
         "Cannot fit empty images"
     );
 
     let working = ColorTransform::prophoto().prepare()?;
     let dense = initial_curves(scan, reference, points, trim, &working)?;
-    let fit = |limit| finish_fit(scan, reference, &dense, trim, limit, method, &working);
+    let (optimizer_scan, optimizer_reference) =
+        optimizer_pair(scan, reference, method, downsample)?;
+    let fit = |limit| {
+        finish_fit(
+            &optimizer_scan,
+            &optimizer_reference,
+            &dense,
+            trim,
+            limit,
+            method,
+            &working,
+        )
+    };
 
     if max_control_points == Some(0) {
         return Ok(fit(0)?.curves);
@@ -149,6 +171,26 @@ pub fn fit_curves_with_tolerance(
         return Ok(candidate);
     }
     Ok(baseline)
+}
+
+/// Prepare the optimizer's sampling images once per fit, preserving the
+/// original images for paired curve initialization and preview comparisons.
+fn optimizer_pair<'a>(
+    scan: &'a Rgb32FImage,
+    reference: &'a RgbImage,
+    method: FitMethod,
+    downsample: f64,
+) -> Result<(Cow<'a, Rgb32FImage>, Cow<'a, RgbImage>)> {
+    if method != FitMethod::Optimize || downsample == 1.0 {
+        return Ok((Cow::Borrowed(scan), Cow::Borrowed(reference)));
+    }
+    let edge = scan
+        .width()
+        .max(scan.height())
+        .min(reference.width().max(reference.height()));
+    let max_edge = (f64::from(edge) / downsample).round_ties_even().max(1.0) as u32;
+    let (scan, reference) = resize_pair(scan, reference, max_edge)?;
+    Ok((Cow::Owned(scan), Cow::Owned(reference)))
 }
 
 /// Optimizer scores can regress with additional anchors. Sample several rich
@@ -566,6 +608,59 @@ mod tests {
     }
 
     #[test]
+    fn optimizer_pair_uses_configurable_resolution() {
+        let scan = Rgb32FImage::new(12, 8);
+        let reference = RgbImage::new(12, 8);
+        for (factor, dimensions) in [
+            (DEFAULT_DOWNSAMPLE, (6, 4)),
+            (1.5, (8, 5)),
+            (f64::MAX, (1, 1)),
+        ] {
+            let (source, target) =
+                optimizer_pair(&scan, &reference, FitMethod::Optimize, factor).unwrap();
+            assert_eq!(source.dimensions(), dimensions);
+            assert_eq!(target.dimensions(), dimensions);
+        }
+
+        let smaller_reference = RgbImage::new(6, 4);
+        let (source, target) =
+            optimizer_pair(&scan, &smaller_reference, FitMethod::Optimize, 2.0).unwrap();
+        assert_eq!(source.dimensions(), (3, 2));
+        assert_eq!(target.dimensions(), (3, 2));
+
+        for (method, factor) in [(FitMethod::Optimize, 1.0), (FitMethod::Paired, 2.0)] {
+            let (source, target) =
+                optimizer_pair(&scan, &smaller_reference, method, factor).unwrap();
+            assert!(matches!(source, Cow::Borrowed(_)));
+            assert!(matches!(target, Cow::Borrowed(_)));
+            assert_eq!(source.dimensions(), (12, 8));
+            assert_eq!(target.dimensions(), (6, 4));
+        }
+    }
+
+    #[test]
+    fn fit_rejects_invalid_downsampling_factors() {
+        let scan = Rgb32FImage::new(2, 2);
+        let reference = RgbImage::new(2, 2);
+        for factor in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.5] {
+            let result = fit_curves_with_tolerance(
+                &scan,
+                &reference,
+                65,
+                0.0,
+                None,
+                FitMethod::Optimize,
+                DEFAULT_CONTROL_POINT_TOLERANCE,
+                factor,
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Downsample factor must be finite and at least 1"
+            );
+        }
+    }
+
+    #[test]
     fn monochrome_fit_selects_the_fewest_points_within_tolerance() {
         let scan = Rgb32FImage::from_fn(64, 1, |x, _| Pixel([(x as f32 + 1.0) / 65.0; 3]));
         let transform = ColorTransform::prophoto().prepare().unwrap();
@@ -575,15 +670,39 @@ mod tests {
             Pixel([(transform.from_working_gray(output) * 255.0).round() as u8; 3])
         });
 
-        let dense =
-            fit_curves_with_tolerance(&scan, &reference, 65, 0.0, Some(0), FitMethod::Paired, 255)
-                .unwrap();
-        let loose =
-            fit_curves_with_tolerance(&scan, &reference, 65, 0.0, None, FitMethod::Paired, 255)
-                .unwrap();
-        let exact =
-            fit_curves_with_tolerance(&scan, &reference, 65, 0.0, None, FitMethod::Paired, 0)
-                .unwrap();
+        let dense = fit_curves_with_tolerance(
+            &scan,
+            &reference,
+            65,
+            0.0,
+            Some(0),
+            FitMethod::Paired,
+            255,
+            DEFAULT_DOWNSAMPLE,
+        )
+        .unwrap();
+        let loose = fit_curves_with_tolerance(
+            &scan,
+            &reference,
+            65,
+            0.0,
+            None,
+            FitMethod::Paired,
+            255,
+            DEFAULT_DOWNSAMPLE,
+        )
+        .unwrap();
+        let exact = fit_curves_with_tolerance(
+            &scan,
+            &reference,
+            65,
+            0.0,
+            None,
+            FitMethod::Paired,
+            0,
+            DEFAULT_DOWNSAMPLE,
+        )
+        .unwrap();
 
         assert!(largest_curve(&dense) > 6);
         assert_eq!(largest_curve(&loose), 2);

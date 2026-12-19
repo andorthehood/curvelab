@@ -1,15 +1,13 @@
 //! Refine the control point coordinates using paired, perceptual colour error.
 
-use super::{Curves, Point, Rgb, quantile, sort_values, trim_edges};
+use super::{Curves, Point, Rgb, quantile, sort_values};
 use crate::bezier::PreparedBezier;
 use crate::color::PreparedTransform;
-use crate::geometry::resize_pair;
 use anyhow::{Result, ensure};
 use image::{Rgb32FImage, RgbImage};
 use rand::{SeedableRng, rngs::StdRng, seq::index};
 use rayon::prelude::*;
 
-const MAX_THUMBNAIL_EDGE: u32 = 800;
 const MAX_SAMPLES: usize = 12_000;
 pub(super) const MAX_MOVABLE_ANCHORS: usize = 12;
 const SCORE_CHUNK_SIZE: usize = 512;
@@ -41,16 +39,41 @@ fn srgb_decode(value: f64) -> f64 {
     }
 }
 
+/// Map a sampling-grid pixel center to the nearest actual pixel center in an
+/// aligned image. Integer arithmetic avoids rounding at image boundaries.
+fn corresponding_pixel(coordinate: u32, grid_extent: u32, image_extent: u32) -> u32 {
+    let image_extent = u64::from(image_extent);
+    ((u64::from(coordinate) * image_extent + image_extent / 2) / u64::from(grid_extent)) as u32
+}
+
 fn sample_pairs<S: Send, T: Send>(
     scan: &Rgb32FImage,
     reference: &RgbImage,
     trim: f64,
     sample: impl Fn(&[f32], &[u8]) -> (S, T) + Sync,
 ) -> Result<(Vec<S>, Vec<T>)> {
-    let (source, target) = resize_pair(scan, reference, MAX_THUMBNAIL_EDGE)?;
-    let source = trim_edges(&source, trim);
-    let target = trim_edges(&target, trim);
-    let count = source.as_raw().len() / 3;
+    ensure!(
+        scan.width() > 0 && scan.height() > 0 && reference.width() > 0 && reference.height() > 0,
+        "Cannot sample empty images"
+    );
+    ensure!(
+        (0.0..0.5).contains(&trim),
+        "Trim must be at least 0 and less than 0.5"
+    );
+
+    // Sample the smaller supplied grid and find corresponding pixels in both
+    // aligned images without further averaging.
+    let pixel_count = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
+    let (width, height) = if pixel_count(scan.dimensions()) <= pixel_count(reference.dimensions()) {
+        scan.dimensions()
+    } else {
+        reference.dimensions()
+    };
+    let left = (f64::from(width) * trim) as u32;
+    let top = (f64::from(height) * trim) as u32;
+    let sample_width = (width - 2 * left) as usize;
+    let sample_height = (height - 2 * top) as usize;
+    let count = sample_width * sample_height;
     // Sample pairs without replacement, reproducibly on a fixed Rust build.
     // The Rust sampler need not generate the same indices as NumPy's PCG64.
     let indices: Vec<_> = if count > MAX_SAMPLES {
@@ -61,11 +84,17 @@ fn sample_pairs<S: Send, T: Send>(
     let samples: Vec<_> = indices
         .into_par_iter()
         .map(|index| {
-            let start = 3 * index;
-            sample(
-                &source.as_raw()[start..start + 3],
-                &target.as_raw()[start..start + 3],
-            )
+            let x = left + (index % sample_width) as u32;
+            let y = top + (index / sample_width) as u32;
+            let input = scan.get_pixel(
+                corresponding_pixel(x, width, scan.width()),
+                corresponding_pixel(y, height, scan.height()),
+            );
+            let output = reference.get_pixel(
+                corresponding_pixel(x, width, reference.width()),
+                corresponding_pixel(y, height, reference.height()),
+            );
+            sample(&input.0, &output.0)
         })
         .collect();
     Ok(samples.into_iter().unzip())
@@ -92,36 +121,44 @@ fn sample_rgb_pairs(
     })
 }
 
-/// Partially compensate for uncommon hues while retaining the whole image's
-/// brightness and colour fidelity.
-fn hue_weights(target_lab: &[Rgb]) -> Vec<f64> {
+/// Partially compensate for uncommon hue and lightness combinations while
+/// retaining the whole image's brightness and colour fidelity.
+fn color_weights(target_lab: &[Rgb]) -> Vec<f64> {
+    const HUE_GROUPS: usize = 13;
+    const LIGHTNESS_GROUPS: usize = 4;
     let groups: Vec<_> = target_lab
         .iter()
-        .map(|&[_, a, b]| {
-            if a.hypot(b) < 0.025 {
+        .map(|&[l, a, b]| {
+            let hue_group = if a.hypot(b) < 0.025 {
                 0
             } else {
                 let hue = b.atan2(a).rem_euclid(std::f64::consts::TAU);
                 (hue / std::f64::consts::TAU * 12.0).floor().min(11.0) as usize + 1
-            }
+            };
+            let lightness_group = (l * LIGHTNESS_GROUPS as f64).floor() as usize;
+            hue_group * LIGHTNESS_GROUPS + lightness_group.min(LIGHTNESS_GROUPS - 1)
         })
         .collect();
-    let mut frequency = [0; 13];
+    let mut frequency = [0; HUE_GROUPS * LIGHTNESS_GROUPS];
     for &group in &groups {
         frequency[group] += 1;
     }
     let balanced: Vec<_> = groups
         .into_iter()
-        .map(|group| 1.0 / (frequency[group] as f64 / target_lab.len() as f64 + 0.02).sqrt())
+        .map(|group| {
+            // Scale the frequency prior with the number of lightness groups.
+            let frequency = frequency[group] as f64 / target_lab.len() as f64;
+            1.0 / (frequency + 0.02 / LIGHTNESS_GROUPS as f64).sqrt()
+        })
         .collect();
     let mean = balanced.iter().sum::<f64>() / balanced.len() as f64;
     balanced
         .into_iter()
-        .map(|weight| 0.65 + 0.35 * weight / mean)
+        .map(|weight| 0.30 + 0.70 * weight / mean)
         .collect()
 }
 
-/// Minimize a hue-balanced Huber loss with a colour-bias penalty. Scoring
+/// Minimize a colour-balanced Huber loss with a colour-bias penalty. Scoring
 /// needs only clipped linear sRGB; applying and reversing the sRGB transfer
 /// curve would cancel out before OKLab. Use separate partial sums per chunk
 /// and combine them in order so parallel scheduling cannot affect the score.
@@ -210,7 +247,7 @@ pub(super) fn refine(
     transform: &PreparedTransform,
 ) -> Result<f64> {
     let (source, target_lab) = sample_rgb_pairs(scan, reference, trim, transform)?;
-    let weights = hue_weights(&target_lab);
+    let weights = color_weights(&target_lab);
     let source: [Vec<f64>; 3] =
         std::array::from_fn(|channel| source.iter().map(|rgb| rgb[channel]).collect());
     refine_anchors(curves, &source, transform, |mapped| {
@@ -373,11 +410,107 @@ mod tests {
     use image::Rgb as Pixel;
 
     #[test]
-    fn hue_weights_preserve_unit_mean() {
-        let lab = [[0.5, 0.0, 0.0], [0.5, 0.1, 0.0], [0.5, 0.0, 0.0]];
-        let weights = hue_weights(&lab);
+    fn sampling_keeps_exact_pixel_pairs_above_thumbnail_size() {
+        let scan = Rgb32FImage::from_fn(1001, 8, |x, y| Pixel([x as f32, y as f32, 0.0]));
+        let reference = RgbImage::from_fn(1001, 8, |x, y| {
+            Pixel([(x % 256) as u8, (x / 256) as u8, y as u8])
+        });
+        let (source, target) = sample_pairs(&scan, &reference, 0.0, |input, output| {
+            (
+                (input[0] as u32, input[1] as u32),
+                (
+                    u32::from(output[0]) + 256 * u32::from(output[1]),
+                    u32::from(output[2]),
+                ),
+            )
+        })
+        .unwrap();
+        let expected: Vec<_> = (0..8)
+            .flat_map(|y| (0..1001).map(move |x| (x, y)))
+            .collect();
+        assert_eq!(source, expected);
+        assert_eq!(target, expected);
+    }
+
+    #[test]
+    fn different_image_sizes_sample_corresponding_pixels_on_the_smaller_grid() {
+        let scan = Rgb32FImage::from_fn(2, 2, |x, y| Pixel([(x + 10 * y) as f32; 3]));
+        let reference = RgbImage::from_fn(5, 3, |x, y| Pixel([(x + 10 * y) as u8; 3]));
+        let (source, target) = sample_pairs(&scan, &reference, 0.0, |input, output| {
+            (input[0] as u8, output[0])
+        })
+        .unwrap();
+        assert_eq!(source, [0, 1, 10, 11]);
+        assert_eq!(target, [1, 3, 21, 23]);
+
+        let scan = Rgb32FImage::from_fn(5, 3, |x, y| Pixel([(x + 10 * y) as f32; 3]));
+        let reference = RgbImage::from_fn(2, 2, |x, y| Pixel([(x + 10 * y) as u8; 3]));
+        let (source, target) = sample_pairs(&scan, &reference, 0.0, |input, output| {
+            (input[0] as u8, output[0])
+        })
+        .unwrap();
+        assert_eq!(source, [1, 3, 21, 23]);
+        assert_eq!(target, [0, 1, 10, 11]);
+    }
+
+    #[test]
+    fn sampling_trims_fractional_margins_and_rejects_empty_images() {
+        let scan = Rgb32FImage::from_fn(10, 6, |x, y| Pixel([(x + 10 * y) as f32; 3]));
+        let reference = RgbImage::from_fn(10, 6, |x, y| Pixel([(x + 10 * y) as u8; 3]));
+        let (source, target) = sample_pairs(&scan, &reference, 0.2, |input, output| {
+            (input[0] as u8, output[0])
+        })
+        .unwrap();
+        let expected: Vec<_> = (1..5)
+            .flat_map(|y| (2..8).map(move |x| x + y * 10))
+            .collect();
+        assert_eq!(source, expected);
+        assert_eq!(target, expected);
+        assert!(sample_pairs(&Rgb32FImage::new(0, 6), &reference, 0.0, |_, _| ((), ())).is_err());
+        assert!(sample_pairs(&scan, &RgbImage::new(10, 0), 0.0, |_, _| ((), ())).is_err());
+    }
+
+    #[test]
+    fn sampling_selects_12_000_unique_deterministic_pairs() {
+        let scan = Rgb32FImage::from_fn(401, 100, |x, y| Pixel([(x + 401 * y) as f32; 3]));
+        let reference = RgbImage::from_fn(401, 100, |x, y| {
+            let id = x + 401 * y;
+            Pixel([(id % 256) as u8, (id / 256) as u8, 0])
+        });
+        let sample = |input: &[f32], output: &[u8]| {
+            (
+                input[0] as u32,
+                u32::from(output[0]) + 256 * u32::from(output[1]),
+            )
+        };
+        let first = sample_pairs(&scan, &reference, 0.0, sample).unwrap();
+        let second = sample_pairs(&scan, &reference, 0.0, sample).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.0, first.1);
+        assert_eq!(first.0.len(), MAX_SAMPLES);
+        assert_eq!(
+            first
+                .0
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            MAX_SAMPLES
+        );
+    }
+
+    #[test]
+    fn color_weights_preserve_unit_mean_and_balance_lightness() {
+        let lab = [
+            [0.35, 0.1, 0.0],
+            [0.85, 0.1, 0.0],
+            [0.35, 0.1, 0.0],
+            [0.35, 0.0, 0.1],
+        ];
+        let weights = color_weights(&lab);
         assert!(weights[1] > weights[0]);
-        assert!((weights.iter().sum::<f64>() - 3.0).abs() < 1e-12);
+        assert!(weights[3] > weights[0]);
+        assert_eq!(weights[0], weights[2]);
+        assert!((weights.iter().sum::<f64>() - lab.len() as f64).abs() < 1e-12);
     }
 
     #[test]
@@ -414,7 +547,7 @@ mod tests {
                 }
             });
             let (source, target_lab) = sample_rgb_pairs(&scan, &target, 0.0, &transform).unwrap();
-            let weights = hue_weights(&target_lab);
+            let weights = color_weights(&target_lab);
             let error = |curves: &Curves| {
                 let mapped = std::array::from_fn(|channel| {
                     let values: Vec<_> = source.iter().map(|rgb| rgb[channel]).collect();
