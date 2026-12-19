@@ -2,13 +2,13 @@
 
 use super::{Curves, Point, Rgb, quantile, sort_values};
 use crate::bezier::PreparedBezier;
-use crate::color::PreparedTransform;
+use crate::color::{PreparedTransform, srgb_decode};
 use anyhow::{Result, ensure};
 use image::{Rgb32FImage, RgbImage};
 use rand::{SeedableRng, rngs::StdRng, seq::index};
 use rayon::prelude::*;
 
-const MAX_SAMPLES: usize = 12_000;
+pub(super) const MAX_SAMPLES: usize = 12_000;
 pub(super) const MAX_MOVABLE_ANCHORS: usize = 12;
 const SCORE_CHUNK_SIZE: usize = 512;
 
@@ -27,16 +27,8 @@ fn matrix_product(matrix: [[f64; 3]; 3], rgb: Rgb) -> Rgb {
     matrix.map(|row| row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2])
 }
 
-fn oklab(linear_rgb: Rgb) -> Rgb {
+pub(super) fn oklab(linear_rgb: Rgb) -> Rgb {
     matrix_product(OKLAB, matrix_product(LMS, linear_rgb).map(f64::cbrt))
-}
-
-fn srgb_decode(value: f64) -> f64 {
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
 }
 
 /// Map a sampling-grid pixel center to the nearest actual pixel center in an
@@ -46,10 +38,11 @@ fn corresponding_pixel(coordinate: u32, grid_extent: u32, image_extent: u32) -> 
     ((u64::from(coordinate) * image_extent + image_extent / 2) / u64::from(grid_extent)) as u32
 }
 
-fn sample_pairs<S: Send, T: Send>(
+pub(super) fn sample_pairs<S: Send, T: Send>(
     scan: &Rgb32FImage,
     reference: &RgbImage,
     trim: f64,
+    limit: usize,
     sample: impl Fn(&[f32], &[u8]) -> (S, T) + Sync,
 ) -> Result<(Vec<S>, Vec<T>)> {
     ensure!(
@@ -60,6 +53,7 @@ fn sample_pairs<S: Send, T: Send>(
         (0.0..0.5).contains(&trim),
         "Trim must be at least 0 and less than 0.5"
     );
+    ensure!(limit > 0, "Sampling requires at least one pair");
 
     // Sample the smaller supplied grid and find corresponding pixels in both
     // aligned images without further averaging.
@@ -76,8 +70,8 @@ fn sample_pairs<S: Send, T: Send>(
     let count = sample_width * sample_height;
     // Sample pairs without replacement, reproducibly on a fixed Rust build.
     // The Rust sampler need not generate the same indices as NumPy's PCG64.
-    let indices: Vec<_> = if count > MAX_SAMPLES {
-        index::sample(&mut StdRng::seed_from_u64(42), count, MAX_SAMPLES).into_vec()
+    let indices: Vec<_> = if count > limit {
+        index::sample(&mut StdRng::seed_from_u64(42), count, limit).into_vec()
     } else {
         (0..count).collect()
     };
@@ -106,7 +100,7 @@ fn sample_rgb_pairs(
     trim: f64,
     transform: &PreparedTransform,
 ) -> Result<(Vec<Rgb>, Vec<Rgb>)> {
-    sample_pairs(scan, reference, trim, |input, output| {
+    sample_pairs(scan, reference, trim, MAX_SAMPLES, |input, output| {
         let working = transform.to_working_rgb([
             f64::from(input[0]),
             f64::from(input[1]),
@@ -262,7 +256,7 @@ pub(super) fn refine_gray(
     trim: f64,
     transform: &PreparedTransform,
 ) -> Result<f64> {
-    let (source, target) = sample_pairs(scan, reference, trim, |input, output| {
+    let (source, target) = sample_pairs(scan, reference, trim, MAX_SAMPLES, |input, output| {
         (
             transform.to_working_gray(f64::from(input[0])),
             srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
@@ -415,16 +409,17 @@ mod tests {
         let reference = RgbImage::from_fn(1001, 8, |x, y| {
             Pixel([(x % 256) as u8, (x / 256) as u8, y as u8])
         });
-        let (source, target) = sample_pairs(&scan, &reference, 0.0, |input, output| {
-            (
-                (input[0] as u32, input[1] as u32),
+        let (source, target) =
+            sample_pairs(&scan, &reference, 0.0, MAX_SAMPLES, |input, output| {
                 (
-                    u32::from(output[0]) + 256 * u32::from(output[1]),
-                    u32::from(output[2]),
-                ),
-            )
-        })
-        .unwrap();
+                    (input[0] as u32, input[1] as u32),
+                    (
+                        u32::from(output[0]) + 256 * u32::from(output[1]),
+                        u32::from(output[2]),
+                    ),
+                )
+            })
+            .unwrap();
         let expected: Vec<_> = (0..8)
             .flat_map(|y| (0..1001).map(move |x| (x, y)))
             .collect();
@@ -436,19 +431,21 @@ mod tests {
     fn different_image_sizes_sample_corresponding_pixels_on_the_smaller_grid() {
         let scan = Rgb32FImage::from_fn(2, 2, |x, y| Pixel([(x + 10 * y) as f32; 3]));
         let reference = RgbImage::from_fn(5, 3, |x, y| Pixel([(x + 10 * y) as u8; 3]));
-        let (source, target) = sample_pairs(&scan, &reference, 0.0, |input, output| {
-            (input[0] as u8, output[0])
-        })
-        .unwrap();
+        let (source, target) =
+            sample_pairs(&scan, &reference, 0.0, MAX_SAMPLES, |input, output| {
+                (input[0] as u8, output[0])
+            })
+            .unwrap();
         assert_eq!(source, [0, 1, 10, 11]);
         assert_eq!(target, [1, 3, 21, 23]);
 
         let scan = Rgb32FImage::from_fn(5, 3, |x, y| Pixel([(x + 10 * y) as f32; 3]));
         let reference = RgbImage::from_fn(2, 2, |x, y| Pixel([(x + 10 * y) as u8; 3]));
-        let (source, target) = sample_pairs(&scan, &reference, 0.0, |input, output| {
-            (input[0] as u8, output[0])
-        })
-        .unwrap();
+        let (source, target) =
+            sample_pairs(&scan, &reference, 0.0, MAX_SAMPLES, |input, output| {
+                (input[0] as u8, output[0])
+            })
+            .unwrap();
         assert_eq!(source, [1, 3, 21, 23]);
         assert_eq!(target, [0, 1, 10, 11]);
     }
@@ -457,17 +454,33 @@ mod tests {
     fn sampling_trims_fractional_margins_and_rejects_empty_images() {
         let scan = Rgb32FImage::from_fn(10, 6, |x, y| Pixel([(x + 10 * y) as f32; 3]));
         let reference = RgbImage::from_fn(10, 6, |x, y| Pixel([(x + 10 * y) as u8; 3]));
-        let (source, target) = sample_pairs(&scan, &reference, 0.2, |input, output| {
-            (input[0] as u8, output[0])
-        })
-        .unwrap();
+        let (source, target) =
+            sample_pairs(&scan, &reference, 0.2, MAX_SAMPLES, |input, output| {
+                (input[0] as u8, output[0])
+            })
+            .unwrap();
         let expected: Vec<_> = (1..5)
             .flat_map(|y| (2..8).map(move |x| x + y * 10))
             .collect();
         assert_eq!(source, expected);
         assert_eq!(target, expected);
-        assert!(sample_pairs(&Rgb32FImage::new(0, 6), &reference, 0.0, |_, _| ((), ())).is_err());
-        assert!(sample_pairs(&scan, &RgbImage::new(10, 0), 0.0, |_, _| ((), ())).is_err());
+        assert!(
+            sample_pairs(
+                &Rgb32FImage::new(0, 6),
+                &reference,
+                0.0,
+                MAX_SAMPLES,
+                |_, _| ((), ())
+            )
+            .is_err()
+        );
+        assert!(
+            sample_pairs(&scan, &RgbImage::new(10, 0), 0.0, MAX_SAMPLES, |_, _| (
+                (),
+                ()
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -483,8 +496,8 @@ mod tests {
                 u32::from(output[0]) + 256 * u32::from(output[1]),
             )
         };
-        let first = sample_pairs(&scan, &reference, 0.0, sample).unwrap();
-        let second = sample_pairs(&scan, &reference, 0.0, sample).unwrap();
+        let first = sample_pairs(&scan, &reference, 0.0, MAX_SAMPLES, sample).unwrap();
+        let second = sample_pairs(&scan, &reference, 0.0, MAX_SAMPLES, sample).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.0, first.1);
         assert_eq!(first.0.len(), MAX_SAMPLES);
@@ -586,13 +599,14 @@ mod tests {
             } else {
                 vec![[0.0, 0.9], [0.6, 0.1], [1.0, 0.0]]
             };
-            let (source, target_lightness) = sample_pairs(&scan, &target, 0.0, |input, output| {
-                (
-                    transform.to_working_gray(f64::from(input[0])),
-                    srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
-                )
-            })
-            .unwrap();
+            let (source, target_lightness) =
+                sample_pairs(&scan, &target, 0.0, MAX_SAMPLES, |input, output| {
+                    (
+                        transform.to_working_gray(f64::from(input[0])),
+                        srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
+                    )
+                })
+                .unwrap();
             let error = |curve: &[Point]| {
                 let mapped = [map_channel(curve, &source, &transform).unwrap()];
                 gray_score(&mapped, &target_lightness)

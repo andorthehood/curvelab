@@ -6,7 +6,7 @@ use curvelab::{
     color::{ColorTransform, WorkingColorSpace},
     embedded::{has_settings, read_settings, write_settings},
     fitting::{
-        DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitMethod, FitOptions, fit_curves,
+        DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitMethod, FitOptions, MatrixFit, fit,
     },
     geometry::apply_geometry,
     jpeg::load_reference,
@@ -39,6 +39,9 @@ pub(super) struct FitArgs {
     /// Fitting algorithm.
     #[arg(long, value_enum, default_value = "paired")]
     method: FitMethod,
+    /// Input matrix fitting for --method optimize. Defaults to perceptual for optimize and off for paired.
+    #[arg(long, value_enum)]
+    matrix_fit: Option<MatrixFit>,
     /// Working color space for the fitted curves.
     #[arg(long, value_enum, default_value = "prophoto-rgb")]
     working_color_space: WorkingColorSpace,
@@ -50,6 +53,20 @@ pub(super) struct FitArgs {
     preserve_edits: bool,
     #[command(flatten)]
     options: OutputArgs,
+}
+
+impl FitArgs {
+    fn matrix_fit(&self) -> Result<MatrixFit> {
+        let mode = self.matrix_fit.unwrap_or(match self.method {
+            FitMethod::Paired => MatrixFit::Off,
+            FitMethod::Optimize => MatrixFit::Perceptual,
+        });
+        ensure!(
+            mode == MatrixFit::Off || self.method == FitMethod::Optimize,
+            "Matrix fitting requires --method optimize"
+        );
+        Ok(mode)
+    }
 }
 
 pub(super) fn run(args: FitArgs) -> Result<()> {
@@ -69,6 +86,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         args.downsample.is_finite() && args.downsample >= 1.0,
         "--downsample must be finite and at least 1"
     );
+    let matrix_fit = args.matrix_fit()?;
     let output_path = args
         .options
         .output
@@ -109,9 +127,10 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         tolerance: args.control_point_tolerance,
         downsample: args.downsample,
         color_transform: ColorTransform::new(args.working_color_space),
+        matrix_fit,
     };
-    let curves = fit_curves(&scan, &reference, &fit_options)?;
-    let mut settings = Settings::new(rotation, crop, fit_options.color_transform, curves);
+    let (curves, color_transform) = fit(&scan, &reference, &fit_options)?;
+    let mut settings = Settings::new(rotation, crop, color_transform, curves);
     if let Some(existing) = existing {
         settings.retouches = existing.retouches;
         settings.gradients = existing.gradients;
@@ -132,6 +151,21 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     if method == FitMethod::Optimize {
         println!("Optimizer downsampling factor: {}", args.downsample);
     }
+    let matrix_status = if settings.color_transform.input_adjustment_matrix
+        == fit_options.color_transform.input_adjustment_matrix
+    {
+        "identity retained"
+    } else {
+        "adjustment accepted"
+    };
+    println!(
+        "Matrix fit: {} ({matrix_status})",
+        match matrix_fit {
+            MatrixFit::Off => "off",
+            MatrixFit::Perceptual => "perceptual",
+            MatrixFit::Rgb => "rgb",
+        }
+    );
     println!(
         "Working space: {}",
         settings.color_transform.working_color_space.label()
@@ -194,6 +228,68 @@ mod tests {
             let mut command = vec!["curvelab", "fit", "scan.dng", "reference.jpg"];
             command.extend(invalid);
             assert!(Cli::try_parse_from(command).is_err());
+        }
+    }
+
+    #[test]
+    fn matrix_fit_defaults_depend_on_the_fitting_method() {
+        for (extra, expected) in [
+            (vec![], MatrixFit::Off),
+            (vec!["--method", "optimize"], MatrixFit::Perceptual),
+            (vec!["--matrix-fit", "off"], MatrixFit::Off),
+            (
+                vec!["--method", "optimize", "--matrix-fit", "off"],
+                MatrixFit::Off,
+            ),
+            (
+                vec!["--method", "optimize", "--matrix-fit", "rgb"],
+                MatrixFit::Rgb,
+            ),
+            (
+                vec!["--method", "optimize", "--matrix-fit", "perceptual"],
+                MatrixFit::Perceptual,
+            ),
+        ] {
+            let mut command = vec!["curvelab", "fit", "scan.dng", "reference.jpg"];
+            command.extend(extra);
+            let cli = Cli::try_parse_from(command).unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command");
+            };
+            assert_eq!(args.matrix_fit().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn matrix_fit_rejects_unsupported_modes_and_requires_optimize() {
+        assert!(
+            Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--matrix-fit",
+                "unknown",
+            ])
+            .is_err()
+        );
+        for mode in ["perceptual", "rgb"] {
+            let cli = Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--matrix-fit",
+                mode,
+            ])
+            .unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command");
+            };
+            assert_eq!(
+                run(args).unwrap_err().to_string(),
+                "Matrix fitting requires --method optimize"
+            );
         }
     }
 
