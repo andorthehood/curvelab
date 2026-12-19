@@ -124,15 +124,15 @@ impl WorkingColorSpace {
 #[serde(deny_unknown_fields)]
 pub struct ColorTransform {
     pub working_color_space: WorkingColorSpace,
-    /// Relative adjustment in the linear working space, before encoding.
-    pub adjustment_matrix: Matrix,
+    /// Relative input adjustment in linear working RGB, before encoding and curves.
+    pub input_adjustment_matrix: Matrix,
 }
 
 impl ColorTransform {
     pub fn new(working_color_space: WorkingColorSpace) -> Self {
         Self {
             working_color_space,
-            adjustment_matrix: IDENTITY_MATRIX,
+            input_adjustment_matrix: IDENTITY_MATRIX,
         }
     }
 
@@ -140,10 +140,10 @@ impl ColorTransform {
         Self::new(WorkingColorSpace::ProPhotoRgb)
     }
 
-    /// The standard conversion followed by the relative linear adjustment.
-    pub fn effective_matrix(&self) -> Matrix {
+    /// Convert linear scanner RGB to standard linear working RGB, then adjust the input.
+    pub fn effective_input_matrix(&self) -> Matrix {
         let standard = self.working_color_space.base_matrix();
-        self.adjustment_matrix.map(|row| {
+        self.input_adjustment_matrix.map(|row| {
             std::array::from_fn(|col| {
                 row[0] * standard[0][col] + row[1] * standard[1][col] + row[2] * standard[2][col]
             })
@@ -152,33 +152,37 @@ impl ColorTransform {
 
     fn validate_neutral_axis(&self) -> Result<()> {
         ensure!(
-            self.adjustment_matrix
+            self.input_adjustment_matrix
                 .iter()
                 .all(|row| (row.iter().sum::<f64>() - 1.0).abs() <= 1e-12),
-            "Color adjustment matrix must preserve neutral gray"
+            "Color input adjustment matrix must preserve neutral gray"
         );
         Ok(())
     }
 
     pub fn prepare(&self) -> Result<PreparedTransform> {
         ensure!(
-            self.adjustment_matrix
+            self.input_adjustment_matrix
                 .iter()
                 .flatten()
                 .all(|value| value.is_finite()),
-            "Color adjustment matrix must contain finite values"
+            "Color input adjustment matrix must contain finite values"
         );
         self.validate_neutral_axis()?;
-        let matrix = self.effective_matrix();
+        let input_matrix = self.effective_input_matrix();
         ensure!(
-            matrix.iter().flatten().all(|value| value.is_finite()),
-            "Working-space matrix must contain finite values"
+            input_matrix.iter().flatten().all(|value| value.is_finite()),
+            "Working-space input matrix must contain finite values"
         );
-        let inverse = invert_matrix(matrix)?;
+        invert_matrix(input_matrix)?;
+
+        let reference_matrix = self.working_color_space.base_matrix();
+        let output_matrix = invert_matrix(reference_matrix)?;
 
         Ok(PreparedTransform {
-            matrix,
-            inverse,
+            input_matrix,
+            reference_matrix,
+            output_matrix,
             working_color_space: self.working_color_space,
         })
     }
@@ -289,20 +293,22 @@ fn invert_matrix(matrix: Matrix) -> Result<Matrix> {
 
 #[derive(Clone, Debug)]
 pub struct PreparedTransform {
-    matrix: Matrix,
-    inverse: Matrix,
+    input_matrix: Matrix,
+    reference_matrix: Matrix,
+    output_matrix: Matrix,
     working_color_space: WorkingColorSpace,
 }
 
 impl PreparedTransform {
     /// Convert normalized linear scanner RGB to encoded working coordinates.
     pub fn to_working_rgb(&self, linear_rgb: [f64; 3]) -> [f64; 3] {
-        multiply(&self.matrix, linear_rgb).map(|component| self.to_working_gray(component))
+        multiply(&self.input_matrix, linear_rgb).map(|component| self.to_working_gray(component))
     }
 
-    /// Decode display-encoded sRGB and convert to working coordinates.
+    /// Decode display-encoded sRGB and convert to standard working coordinates.
     pub fn reference_to_working(&self, reference: [f64; 3]) -> [f64; 3] {
-        self.to_working_rgb(reference.map(srgb_decode))
+        multiply(&self.reference_matrix, reference.map(srgb_decode))
+            .map(|component| self.to_working_gray(component))
     }
 
     /// Encode a neutral linear intensity in the working space. On the gray
@@ -324,7 +330,7 @@ impl PreparedTransform {
     }
 
     pub(crate) fn linear_working_to_srgb(&self, linear: [f64; 3]) -> [f64; 3] {
-        multiply(&self.inverse, linear).map(|value| value.clamp(0.0, 1.0))
+        multiply(&self.output_matrix, linear).map(|value| value.clamp(0.0, 1.0))
     }
 
     /// Decode working coordinates and return linear sRGB clipped to display gamut.
@@ -354,7 +360,7 @@ mod tests {
     fn working_space_round_trips_display_rgb() {
         for space in WORKING_SPACES {
             let color = ColorTransform::new(space);
-            assert_eq!(color.effective_matrix(), space.base_matrix());
+            assert_eq!(color.effective_input_matrix(), space.base_matrix());
             let transform = color.prepare().unwrap();
             for rgb in [
                 [0.0, 0.0, 0.0],
@@ -438,9 +444,9 @@ mod tests {
     }
 
     #[test]
-    fn adjustment_mixes_linear_working_channels_and_inverts_after_curves() {
+    fn input_adjustment_changes_color_with_identity_curves() {
         let mut color = ColorTransform::prophoto();
-        color.adjustment_matrix = [[0.9, 0.1, 0.0], [0.0, 0.8, 0.2], [0.05, 0.0, 0.95]];
+        color.input_adjustment_matrix = [[0.9, 0.1, 0.0], [0.0, 0.8, 0.2], [0.05, 0.0, 0.95]];
         let transform = color.prepare().unwrap();
         let rgb = [0.12, 0.021, 0.009];
         let working = transform.to_working_rgb(rgb);
@@ -451,37 +457,66 @@ mod tests {
         ]) {
             assert!((actual - expected).abs() < 1e-12);
         }
-        let restored = transform.from_working_linear_rgb(working);
-        for (actual, expected) in restored.into_iter().zip(rgb) {
+        // Identity curves leave the input adjustment in effect. The output
+        // conversion uses the inverse of the standard ProPhoto matrix.
+        let adjusted = transform.from_working_linear_rgb(working);
+        for (actual, expected) in adjusted.into_iter().zip([
+            0.11332051169745329,
+            0.017473994612259295,
+            0.01304281111012637,
+        ]) {
             assert!((actual - expected).abs() < 1e-12);
         }
+        assert_ne!(adjusted, rgb);
         for channel in transform.to_working_rgb([0.4; 3]) {
             assert!((channel - transform.to_working_gray(0.4)).abs() < 1e-12);
         }
     }
 
     #[test]
-    fn rejects_invalid_adjustment_matrices() {
+    fn input_adjustment_preserves_reference_and_output_color_space() {
+        let reference = [0.6, 0.2, 0.3];
+        let linear = reference.map(srgb_decode);
+        for space in WORKING_SPACES {
+            let mut color = ColorTransform::new(space);
+            let standard = color.prepare().unwrap();
+            color.input_adjustment_matrix = [[0.9, 0.1, 0.0], [0.0, 0.8, 0.2], [0.05, 0.0, 0.95]];
+            let adjusted = color.prepare().unwrap();
+            let working_reference = adjusted.reference_to_working(reference);
+            assert_eq!(working_reference, standard.reference_to_working(reference));
+            assert_ne!(adjusted.to_working_rgb(linear), working_reference);
+            let restored = adjusted.from_working_rgb(working_reference);
+            assert_eq!(restored, standard.from_working_rgb(working_reference));
+            for (actual, expected) in restored.into_iter().zip(reference) {
+                assert!((actual - expected).abs() < 1e-12, "{space:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_input_adjustment_matrices() {
         let mut color = ColorTransform::prophoto();
-        color.adjustment_matrix[1] = color.adjustment_matrix[0];
+        color.input_adjustment_matrix[1] = color.input_adjustment_matrix[0];
         assert!(color.prepare().is_err());
         let mut color = ColorTransform::prophoto();
-        color.adjustment_matrix[0][0] = 0.9;
+        color.input_adjustment_matrix[0][0] = 0.9;
         assert!(color.prepare().is_err());
         let mut color = ColorTransform::prophoto();
-        color.adjustment_matrix[0][1] = f64::NAN;
+        color.input_adjustment_matrix[0][1] = f64::NAN;
         assert!(color.prepare().is_err());
     }
 
     #[test]
-    fn named_transform_schema_requires_an_adjustment_matrix() {
-        let json = serde_json::json!({"working_color_space": "display_p3", "adjustment_matrix": IDENTITY_MATRIX});
+    fn named_transform_schema_requires_an_input_adjustment_matrix() {
+        let json = serde_json::json!({"working_color_space": "display_p3", "input_adjustment_matrix": IDENTITY_MATRIX});
         let color: ColorTransform = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(color, ColorTransform::new(WorkingColorSpace::DisplayP3));
         assert_eq!(serde_json::to_value(color).unwrap(), json);
         for invalid in [
             serde_json::json!({"working_color_space": "display_p3"}),
-            serde_json::json!({"working_color_space": "unknown", "adjustment_matrix": IDENTITY_MATRIX}),
+            serde_json::json!({"working_color_space": "unknown", "input_adjustment_matrix": IDENTITY_MATRIX}),
+            serde_json::json!({"working_color_space": "display_p3", "adjustment_matrix": IDENTITY_MATRIX}),
+            serde_json::json!({"working_color_space": "display_p3", "input_adjustment_matrix": IDENTITY_MATRIX, "adjustment_matrix": IDENTITY_MATRIX}),
             serde_json::json!({"matrix": IDENTITY_MATRIX, "gamma": 1.8, "linear_threshold": 1.0 / 512.0, "linear_scale": 16.0}),
         ] {
             assert!(serde_json::from_value::<ColorTransform>(invalid).is_err());

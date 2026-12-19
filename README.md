@@ -98,11 +98,13 @@ The refit uses the current CurveLab retouches and gradients on the uncropped lin
 Automatic fitting works with both positives and negatives. It determines the direction of each curve from corresponding pixels in the DNG and reference image.
 
 - `paired` (default) estimates monotonic curves from corresponding pixels after alignment.
-- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. It gives uncommon hue and lightness combinations more weight while retaining the whole image's color fidelity.
+- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. It then jointly optimizes the selected RGB curve anchors and the input adjustment matrix, with additional weight given to uncommon color groups across hue, lightness and chroma.
 
 Select the curve working space with `--working-color-space prophoto-rgb` (the default), `adobe-rgb`, `display-p3`, `rec2020`, or `linear-srgb`. The reference colors and rendered JPEG use sRGB in every case.
 
-Fitting embeds the identity adjustment matrix alongside the named working space and fitted curves. To customize the relative adjustment matrix, edit the `color_transform.adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
+Matrix fitting is available with `--method optimize`. Use `--matrix-fit perceptual` (the default for `optimize`) to fit the matrix and curves against perceptual OKLab error, `--matrix-fit rgb` to use RGB channel error, or `--matrix-fit off` to fit curves with the identity input matrix. The `paired` method uses the identity matrix. Neutral monochrome scans and references use a single gray curve with the identity matrix and skip joint RGB optimization.
+
+Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color_transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
 
 The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding pixel pairs, selected reproducibly from the aligned images. `--downsample` sets the optimizer sampling factor, with a default of 2 that halves each dimension of the smaller aligned image. The factor can be fractional and must be at least 1. Use `--downsample 1` to sample at native resolution. In that case, when the images have different resolutions, optimization samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image.
 
@@ -126,7 +128,7 @@ The fitter aligns the images automatically, checking both contrast polarities an
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the original image samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and `retouches` and `gradients` arrays. The display color space defines the space used for matching the reference and encoding the rendered image.
+Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and `retouches` and `gradients` arrays. The `color_transform` object requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image.
 
 ```json
 {
@@ -137,7 +139,7 @@ Version 1 requires the interpolation method, display color space, geometry, work
   "crop": [0.04, 0.12, 0.90, 0.94],
   "color_transform": {
     "working_color_space": "prophoto_rgb",
-    "adjustment_matrix": [
+    "input_adjustment_matrix": [
       [1, 0, 0],
       [0, 1, 0],
       [0, 0, 1]
@@ -163,7 +165,7 @@ For monochrome settings, the `curves` object has this form:
 }
 ```
 
-The named working space defines the standard color conversion and transfer function. CurveLab interprets normalized linear DNG samples as linear sRGB. It converts them to linear working RGB, multiplies by `adjustment_matrix`, then applies the working-space transfer function to obtain the curve coordinates. After the curves, the renderer reverses the transfer function and both matrices, then encodes sRGB. The identity adjustment uses the standard working space. Adjustments must be finite, invertible and preserve neutral gray (each row sums to 1). Values outside the supported channel range are clipped.
+The named working space defines the standard color conversion and transfer function. CurveLab interprets normalized linear DNG samples as linear sRGB. Let `P` be the standard matrix from linear sRGB to linear working RGB, and `A` be `input_adjustment_matrix`. The renderer first applies `A × P`, then applies the working-space transfer function to obtain the curve coordinates. After the curves, the renderer reverses the transfer function and applies the standard inverse matrix `P⁻¹` to convert to linear sRGB before encoding sRGB. The identity adjustment uses the standard working space. Input adjustments must be finite, invertible and preserve neutral gray (each row sums to 1). Values outside the supported channel range are clipped.
 
 ProPhoto RGB uses D50 Bradford adaptation and its standard 1.8 gamma with a linear toe. Adobe RGB (1998) uses its 563/256 gamma, Display P3 uses the sRGB transfer function, Rec. 2020 uses the BT.2020-2 transfer function, and linear sRGB uses linear coordinates. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code) and [BT.2020-2 specification](https://www.itu.int/rec/R-REC-BT.2020-2-201510-I).
 
@@ -273,7 +275,7 @@ The linear gradient uses a smoothstep transition between its zero and full point
 
 - Designed for 9–16-bit unsigned RGB and monochrome linear DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing before use.
 - Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Fitting fails if the images cannot be aligned reliably, for example when perspective changes substantially or there is insufficient matching image structure.
-- Global RGB curves approximate color transformations. Classical healing uses an approximation, and unsupported retouch operations and other adjustments in references can leave residual differences.
+- Global RGB curves and input matrices approximate color transformations. Classical healing uses an approximation, and unsupported retouch operations and other adjustments in references can leave residual differences.
 
 ## Tests
 

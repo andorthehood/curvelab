@@ -1,9 +1,10 @@
 //! Fit compact curves in the selected working space to aligned image pairs.
 
+mod adjustment;
 mod optimize;
 mod simplify;
 
-use crate::color::{ColorTransform, PreparedTransform, is_monochrome};
+use crate::color::{ColorTransform, PreparedTransform, is_monochrome, srgb_decode};
 use crate::geometry::{resize_pair, resize_reference};
 use crate::renderer::render_curves;
 use crate::settings::{CurveSet, Settings};
@@ -36,6 +37,15 @@ pub enum FitMethod {
     Optimize,
 }
 
+/// Objective for the optional input-only color matrix refinement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum MatrixFit {
+    Off,
+    #[default]
+    Perceptual,
+    Rgb,
+}
+
 #[derive(Clone, Debug)]
 pub struct FitOptions {
     pub points: usize,
@@ -46,6 +56,8 @@ pub struct FitOptions {
     /// Divide the dimensions used for optimizer sampling by this factor.
     pub downsample: f64,
     pub color_transform: ColorTransform,
+    /// Jointly refine an input matrix and curve anchors with optimized fitting.
+    pub matrix_fit: MatrixFit,
 }
 
 impl Default for FitOptions {
@@ -58,28 +70,32 @@ impl Default for FitOptions {
             tolerance: DEFAULT_CONTROL_POINT_TOLERANCE,
             downsample: DEFAULT_DOWNSAMPLE,
             color_transform: ColorTransform::prophoto(),
+            matrix_fit: MatrixFit::default(),
         }
     }
 }
 
-/// Fit editable control points in the selected working space, choosing the
-/// fewest whose preview meets the worst-channel tolerance of a richer fit.
-/// An absent ceiling allows all sampled points; zero retains the dense curve.
-/// The scan and reference must have the same geometry and be normalized
+/// Fit editable curves and, for optimized RGB fitting, refine the relative
+/// input color matrix. A matrix candidate is accepted only when the rendered
+/// preview improves on the curve-only fit without increasing either RGB or
+/// perceptual error.
+/// Paired and monochrome fitting use the supplied transform unchanged.
+/// The scan and reference must have the same geometry and contain normalized
 /// linear RGB and display-encoded sRGB, respectively.
-pub fn fit_curves(
+pub fn fit(
     scan: &Rgb32FImage,
     reference: &RgbImage,
     options: &FitOptions,
-) -> Result<CurveSet> {
+) -> Result<(CurveSet, ColorTransform)> {
     let FitOptions {
         points,
         trim,
         max_control_points,
         method,
-        tolerance,
         downsample,
         ref color_transform,
+        matrix_fit,
+        ..
     } = *options;
 
     ensure!(
@@ -107,22 +123,76 @@ pub fn fit_curves(
     let dense = initial_curves(scan, reference, points, trim, &working)?;
     let (optimizer_scan, optimizer_reference) =
         optimizer_pair(scan, reference, method, downsample)?;
+    let curves = fit_curve_baseline(
+        scan,
+        &optimizer_scan,
+        &optimizer_reference,
+        &dense,
+        options,
+        &working,
+    )?;
+    if method != FitMethod::Optimize
+        || matrix_fit == MatrixFit::Off
+        || matches!(curves, CurveSet::Monochrome { .. })
+    {
+        return Ok((curves, color_transform.clone()));
+    }
+
+    let candidates = adjustment::candidates(
+        &optimizer_scan,
+        &optimizer_reference,
+        trim,
+        color_transform,
+        &curves,
+        matrix_fit,
+    )?;
+    drop(optimizer_scan);
+    drop(optimizer_reference);
+    choose_matrix_fit(
+        scan,
+        reference,
+        curves,
+        color_transform.clone(),
+        candidates,
+        matrix_fit,
+    )
+}
+
+/// Choose the fewest curve anchors whose preview meets the calibrated
+/// worst-channel tolerance. No ceiling allows all sampled points; zero
+/// explicitly retains the dense curves.
+fn fit_curve_baseline(
+    scan: &Rgb32FImage,
+    optimizer_scan: &Rgb32FImage,
+    optimizer_reference: &RgbImage,
+    dense: &CurveSet,
+    options: &FitOptions,
+    working: &PreparedTransform,
+) -> Result<CurveSet> {
+    let FitOptions {
+        trim,
+        max_control_points,
+        method,
+        tolerance,
+        ref color_transform,
+        ..
+    } = *options;
     let fit = |limit| {
         finish_fit(
-            &optimizer_scan,
-            &optimizer_reference,
-            &dense,
+            optimizer_scan,
+            optimizer_reference,
+            dense,
             trim,
             limit,
             method,
-            &working,
+            working,
         )
     };
 
     if max_control_points == Some(0) {
         return Ok(fit(0)?.curves);
     }
-    let dense_count = largest_curve(&dense);
+    let dense_count = largest_curve(dense);
     let maximum = max_control_points.unwrap_or(dense_count).min(dense_count);
     if maximum == 2 {
         return Ok(fit(2)?.curves);
@@ -182,6 +252,113 @@ pub fn fit_curves(
         return Ok(candidate);
     }
     Ok(baseline)
+}
+
+/// Use the same native-to-preview rendering as adaptive anchor selection,
+/// checking displayed colors after resampling instead of pointwise sample loss.
+fn choose_matrix_fit(
+    scan: &Rgb32FImage,
+    reference: &RgbImage,
+    curves: CurveSet,
+    transform: ColorTransform,
+    candidates: Vec<(CurveSet, ColorTransform)>,
+    objective: MatrixFit,
+) -> Result<(CurveSet, ColorTransform)> {
+    if candidates.is_empty() {
+        return Ok((curves, transform));
+    }
+    let baseline = preview(scan, &curves, &transform)?;
+    let target = if reference.dimensions() == baseline.dimensions() {
+        Cow::Borrowed(reference)
+    } else {
+        Cow::Owned(resize_reference(
+            reference,
+            baseline.width(),
+            baseline.height(),
+        )?)
+    };
+    let reference_error = preview_error(&baseline, &target);
+    let mut best_error = reference_error;
+    let mut best = (curves, transform);
+    for (curves, transform) in candidates {
+        if curves == best.0 && transform == best.1 {
+            continue;
+        }
+        let candidate = preview(scan, &curves, &transform)?;
+        let error = preview_error(&candidate, &target);
+        if error.improves(reference_error) && error.prefers(best_error, objective) {
+            best_error = error;
+            best = (curves, transform);
+        }
+    }
+    Ok(best)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreviewError {
+    rgb: f64,
+    perceptual: f64,
+}
+
+impl PreviewError {
+    fn improves(self, baseline: Self) -> bool {
+        self.rgb <= baseline.rgb
+            && self.perceptual <= baseline.perceptual
+            && (self.rgb < baseline.rgb || self.perceptual < baseline.perceptual)
+    }
+
+    fn prefers(self, other: Self, objective: MatrixFit) -> bool {
+        let key = |error: Self| match objective {
+            MatrixFit::Rgb => (error.rgb, error.perceptual),
+            MatrixFit::Perceptual | MatrixFit::Off => (error.perceptual, error.rgb),
+        };
+        key(self) < key(other)
+    }
+}
+
+fn preview_error(image: &RgbImage, reference: &RgbImage) -> PreviewError {
+    assert_eq!(image.dimensions(), reference.dimensions());
+    let lab = |rgb: &[u8]| {
+        optimize::oklab(std::array::from_fn(|i| {
+            srgb_decode(f64::from(rgb[i]) / 255.0)
+        }))
+    };
+    // Sum fixed-size chunks in order to make near-tie comparisons reproducible.
+    let chunks: Vec<_> = image
+        .as_raw()
+        .par_chunks(512 * 3)
+        .zip(reference.as_raw().par_chunks(512 * 3))
+        .map(|(actual, target)| {
+            let mut rgb = 0u64;
+            let mut perceptual = 0.0;
+            for (actual, target) in actual.chunks_exact(3).zip(target.chunks_exact(3)) {
+                rgb += actual
+                    .iter()
+                    .zip(target)
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                    .sum::<u64>();
+                let a = lab(actual);
+                let b = lab(target);
+                perceptual += a
+                    .iter()
+                    .zip(b)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+            }
+            (rgb, perceptual)
+        })
+        .collect();
+    let (rgb, perceptual) = chunks
+        .into_iter()
+        .fold((0u64, 0.0), |(rgb, perceptual), (r, p)| {
+            (rgb + r, perceptual + p)
+        });
+    let pixels = f64::from(image.width()) * f64::from(image.height());
+    PreviewError {
+        rgb: rgb as f64 / (3.0 * pixels),
+        perceptual: perceptual / pixels,
+    }
 }
 
 /// Prepare the optimizer's sampling images once per fit, preserving the
@@ -548,6 +725,110 @@ mod tests {
     use crate::color::WorkingColorSpace;
     use image::Rgb as Pixel;
 
+    fn fit_curves(
+        scan: &Rgb32FImage,
+        reference: &RgbImage,
+        options: &FitOptions,
+    ) -> Result<CurveSet> {
+        fit(
+            scan,
+            reference,
+            &FitOptions {
+                matrix_fit: MatrixFit::Off,
+                ..options.clone()
+            },
+        )
+        .map(|(curves, _)| curves)
+    }
+
+    #[test]
+    fn matrix_candidate_must_pass_both_preview_errors() {
+        let baseline = PreviewError {
+            rgb: 2.0,
+            perceptual: 0.02,
+        };
+        assert!(
+            PreviewError {
+                rgb: 1.0,
+                perceptual: 0.01
+            }
+            .improves(baseline)
+        );
+        assert!(
+            PreviewError {
+                rgb: 1.0,
+                perceptual: 0.02
+            }
+            .improves(baseline)
+        );
+        assert!(
+            PreviewError {
+                rgb: 2.0,
+                perceptual: 0.01
+            }
+            .improves(baseline)
+        );
+        assert!(
+            !PreviewError {
+                rgb: 1.0,
+                perceptual: 0.03
+            }
+            .improves(baseline)
+        );
+        assert!(
+            !PreviewError {
+                rgb: 3.0,
+                perceptual: 0.01
+            }
+            .improves(baseline)
+        );
+        assert!(!baseline.improves(baseline));
+    }
+
+    #[test]
+    fn matrix_candidate_is_accepted_or_rejected_on_the_rendered_preview() {
+        let scan = Rgb32FImage::from_fn(16, 8, |x, y| {
+            Pixel([
+                0.1 + x as f32 * 0.04,
+                0.2 + y as f32 * 0.06,
+                0.7 - x as f32 * 0.02,
+            ])
+        });
+        let identity = vec![[0.0, 0.0], [1.0, 1.0]];
+        let curves = CurveSet::Rgb {
+            red: identity.clone(),
+            green: identity.clone(),
+            blue: identity,
+        };
+        let baseline = ColorTransform::new(WorkingColorSpace::LinearSrgb);
+        let mut adjusted = baseline.clone();
+        adjusted.input_adjustment_matrix = [[0.8, 0.2, 0.0], [0.0, 0.9, 0.1], [0.1, 0.0, 0.9]];
+        for objective in [MatrixFit::Rgb, MatrixFit::Perceptual] {
+            let target = preview(&scan, &curves, &adjusted).unwrap();
+            let result = choose_matrix_fit(
+                &scan,
+                &target,
+                curves.clone(),
+                baseline.clone(),
+                vec![(curves.clone(), adjusted.clone())],
+                objective,
+            )
+            .unwrap();
+            assert_eq!(result, (curves.clone(), adjusted.clone()));
+            let target = preview(&scan, &curves, &baseline).unwrap();
+            let result = choose_matrix_fit(
+                &scan,
+                &target,
+                curves.clone(),
+                baseline.clone(),
+                vec![(curves.clone(), adjusted.clone())],
+                objective,
+            )
+            .unwrap();
+            assert_eq!(result, (curves.clone(), baseline.clone()));
+        }
+    }
+
     #[test]
     fn constant_input_gives_constant_output() {
         let curve = fit_paired_channel(vec![0.2; 3], vec![0.7, 0.4, 0.3], 65);
@@ -755,7 +1036,7 @@ mod tests {
             }
         });
         let mut color_transform = ColorTransform::new(WorkingColorSpace::LinearSrgb);
-        color_transform.adjustment_matrix =
+        color_transform.input_adjustment_matrix =
             [[0.9, 0.05, 0.05], [0.04, 0.92, 0.04], [0.03, 0.02, 0.95]];
         let transform = color_transform.prepare().unwrap();
         let reference = RgbImage::from_fn(2, 1, |x, _| {

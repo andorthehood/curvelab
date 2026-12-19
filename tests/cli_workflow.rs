@@ -205,7 +205,7 @@ fn fits_and_renders_in_each_named_working_space() {
     ] {
         let dng = format!("{name}.dng");
         fs::copy(&source, directory.join(&dng)).unwrap();
-        run(
+        let fitted_output = run(
             directory,
             &[
                 "fit",
@@ -213,6 +213,8 @@ fn fits_and_renders_in_each_named_working_space() {
                 "color-reference.jpg",
                 "--method",
                 "optimize",
+                "--matrix-fit",
+                "off",
                 "--working-color-space",
                 name,
                 "--max-control-points",
@@ -222,6 +224,7 @@ fn fits_and_renders_in_each_named_working_space() {
                 "--force",
             ],
         );
+        assert!(fitted_output.contains("Matrix fit: off (identity retained)"));
         let mut settings = inspect(directory, &dng);
         assert_eq!(settings.color_transform, ColorTransform::new(space));
         run(
@@ -233,7 +236,7 @@ fn fits_and_renders_in_each_named_working_space() {
         assert_eq!(fitted.dimensions(), (384, 256));
 
         if space == WorkingColorSpace::DisplayP3 {
-            settings.color_transform.adjustment_matrix[0] = [0.98, 0.02, 0.0];
+            settings.color_transform.input_adjustment_matrix[0] = [0.98, 0.02, 0.0];
             write_settings(&directory.join(&dng), &settings, true).unwrap();
             assert_eq!(inspect(directory, &dng), settings);
             run(
@@ -244,6 +247,57 @@ fn fits_and_renders_in_each_named_working_space() {
             assert_eq!(adjusted.dimensions(), fitted.dimensions());
             assert_ne!(adjusted, fitted);
         }
+    }
+}
+
+#[test]
+fn optimized_matrix_fits_round_trip_through_embedded_settings() {
+    let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
+    let directory = temp.path();
+    let source = directory.join("color-negative.dng");
+    let original = load_dng(&source).unwrap();
+    let identity = ColorTransform::new(WorkingColorSpace::ProPhotoRgb);
+
+    for (mode, extra) in [("perceptual", vec![]), ("rgb", vec!["--matrix-fit", "rgb"])] {
+        let dng = format!("{mode}.dng");
+        fs::copy(&source, directory.join(&dng)).unwrap();
+        let mut args = vec![
+            "fit",
+            &dng,
+            "color-reference.jpg",
+            "--method",
+            "optimize",
+            "--max-control-points",
+            "4",
+            "--output",
+            "fitted.jpg",
+            "--force",
+        ];
+        args.extend(extra);
+        let fitted_output = run(directory, &args);
+        let settings = inspect(directory, &dng);
+        assert_eq!(settings.version, SETTINGS_VERSION);
+        assert_eq!(
+            settings.color_transform.working_color_space,
+            WorkingColorSpace::ProPhotoRgb
+        );
+        assert!(matches!(settings.curves, CurveSet::Rgb { .. }));
+        let expected_status = if settings.color_transform == identity {
+            "identity retained"
+        } else {
+            "adjustment accepted"
+        };
+        assert!(fitted_output.contains(&format!("Matrix fit: {mode} ({expected_status})")));
+
+        run(
+            directory,
+            &["render", &dng, "--output", "rendered.jpg", "--force"],
+        );
+        let fitted = decoded_jpeg(&directory.join("fitted.jpg"));
+        assert_eq!(fitted, decoded_jpeg(&directory.join("rendered.jpg")));
+        assert_eq!(fitted.dimensions(), original.dimensions());
+        assert_eq!(inspect(directory, &dng), settings);
+        assert_eq!(load_dng(&directory.join(&dng)).unwrap(), original);
     }
 }
 
@@ -324,7 +378,9 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
         ],
     );
     assert!(half_resolution.contains("Optimizer downsampling factor: 2"));
+    assert!(half_resolution.contains("Matrix fit: perceptual (identity retained)"));
     let half_settings = inspect(directory, "monochrome-negative.dng");
+    assert_eq!(half_settings.color_transform, ColorTransform::prophoto());
 
     let native_resolution = run(
         directory,
@@ -344,7 +400,9 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
         ],
     );
     assert!(native_resolution.contains("Optimizer downsampling factor: 1"));
+    assert!(native_resolution.contains("Matrix fit: perceptual (identity retained)"));
     let native_settings = inspect(directory, "monochrome-negative.dng");
+    assert_eq!(native_settings.color_transform, ColorTransform::prophoto());
     assert_ne!(half_settings.curves, native_settings.curves);
     assert_eq!(half_settings.rotation, native_settings.rotation);
     assert_eq!(half_settings.crop, native_settings.crop);
