@@ -83,42 +83,29 @@ fn sample_segments(points: &[Point]) -> Vec<Point> {
     samples
 }
 
-fn score(
-    points: &[Point],
-    anchors: &[usize],
-    samples: &[Point],
-    average_error: bool,
-) -> Result<(f64, f64)> {
+fn score(points: &[Point], anchors: &[usize], samples: &[Point]) -> Result<(f64, f64)> {
     let prepared = PreparedBezier::new(&select(points, anchors))?;
     let (mut max_error, mut sum) = (0.0_f64, 0.0);
     for &[x, y] in samples {
         let error = (prepared.evaluate(x) - y).abs();
         max_error = max_error.max(error);
-        sum += if average_error { error } else { error * error };
+        sum += error;
     }
     let mean = sum / samples.len() as f64;
-    Ok(if average_error {
-        (mean, max_error)
-    } else {
-        (max_error, mean)
-    })
+    Ok((mean, max_error))
 }
 
 /// Refine a linear seed for actual cubic interpolation, testing both sampled
 /// points and a few interior values of each interval. Preserve endpoints of
 /// the active range and keep anchors on the original sampled curve.
-pub(super) fn simplify(
-    curve: &[Point],
-    max_points: usize,
-    average_error: bool,
-) -> Result<Vec<Point>> {
+pub(super) fn simplify(curve: &[Point], max_points: usize) -> Result<Vec<Point>> {
     let points = active_points(curve);
     if points.len() <= max_points {
         return Ok(points);
     }
     let mut anchors = linear_seed(&points, max_points);
     let samples = sample_segments(&points);
-    let mut best = score(&points, &anchors, &samples, average_error)?;
+    let mut best = score(&points, &anchors, &samples)?;
 
     // Use spare anchors to address the largest remaining deviations.
     while anchors.len() < max_points {
@@ -136,7 +123,7 @@ pub(super) fn simplify(
             let mut trial = anchors.clone();
             let position = trial.binary_search(&candidate).unwrap_err();
             trial.insert(position, candidate);
-            let quality = score(&points, &trial, &samples, average_error)?;
+            let quality = score(&points, &trial, &samples)?;
             if quality < best {
                 best = quality;
                 improved = Some(trial);
@@ -174,7 +161,7 @@ pub(super) fn simplify(
             let mut best_index = previous;
             for &candidate in &coarse {
                 trial[position] = candidate;
-                let quality = score(&points, &trial, &samples, average_error)?;
+                let quality = score(&points, &trial, &samples)?;
                 if quality < best {
                     best = quality;
                     best_index = candidate;
@@ -190,7 +177,7 @@ pub(super) fn simplify(
                 let fine_high = high.min(best_index + step);
                 for candidate in fine_low..=fine_high {
                     trial[position] = candidate;
-                    let quality = score(&points, &trial, &samples, average_error)?;
+                    let quality = score(&points, &trial, &samples)?;
                     if quality < best {
                         best = quality;
                         best_index = candidate;
@@ -216,10 +203,7 @@ mod tests {
     #[test]
     fn constant_extension_is_implicit() {
         let curve = [[0.0, 1.0], [0.1, 1.0], [0.2, 0.0], [1.0, 0.0]];
-        assert_eq!(
-            simplify(&curve, 6, false).unwrap(),
-            [[0.1, 1.0], [0.2, 0.0]]
-        );
+        assert_eq!(simplify(&curve, 6).unwrap(), [[0.1, 1.0], [0.2, 0.0]]);
     }
 
     #[test]
@@ -231,7 +215,7 @@ mod tests {
             })
             .collect();
         for cap in [2, 3, 6] {
-            let fitted = simplify(&curve, cap, false).unwrap();
+            let fitted = simplify(&curve, cap).unwrap();
             assert!(fitted.len() <= cap);
             assert_eq!(fitted.first(), curve.first());
             assert_eq!(fitted.last(), curve.last());
