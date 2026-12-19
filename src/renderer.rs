@@ -18,9 +18,10 @@ use crate::{
 /// Apply the color transform and Bézier curves to an already cropped scan.
 pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
     settings.validate_format()?;
-    let transform = settings.color_transform.prepare()?;
+    let color = &settings.color;
+    let transform = color.color_transform.prepare()?;
     let mut output = vec![0u8; scan.as_raw().len()];
-    match (settings.curve_interpolation, &settings.curves) {
+    match (color.curve_interpolation, &color.curves) {
         (CurveInterpolation::PchipBezier, CurveSet::Rgb { red, green, blue }) => {
             let curves = [
                 PreparedBezier::new(red)?,
@@ -39,7 +40,7 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
                     for (channel, curve) in working.iter_mut().zip(&curves) {
                         *channel = curve.evaluate(*channel);
                     }
-                    let display = match settings.display_color_space {
+                    let display = match color.display_color_space {
                         DisplayColorSpace::Srgb => transform.from_working_rgb(working),
                     };
                     for (channel, value) in pixel.iter_mut().zip(display) {
@@ -59,7 +60,7 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
                 .for_each(|(source, pixel)| {
                     let working = transform.to_working_gray(f64::from(source[0]));
                     let mapped = curve.evaluate(working);
-                    let display = match settings.display_color_space {
+                    let display = match color.display_color_space {
                         DisplayColorSpace::Srgb => transform.from_working_gray(mapped),
                     };
                     pixel.fill((display * 255.0).round_ties_even() as u8);
