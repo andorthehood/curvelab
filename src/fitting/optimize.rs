@@ -61,8 +61,8 @@ fn sample_pairs<S: Send, T: Send>(
         "Trim must be at least 0 and less than 0.5"
     );
 
-    // Sample the smaller native grid and find corresponding actual pixels in
-    // both aligned images. Fine colour details survive without area averaging.
+    // Sample the smaller supplied grid and find corresponding pixels in both
+    // aligned images without further averaging.
     let pixel_count = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
     let (width, height) = if pixel_count(scan.dimensions()) <= pixel_count(reference.dimensions()) {
         scan.dimensions()

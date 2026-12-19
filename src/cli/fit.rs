@@ -5,7 +5,9 @@ use clap::Args;
 use curvelab::{
     color::ColorTransform,
     embedded::{has_settings, read_settings, write_settings},
-    fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, FitMethod, fit_curves_with_tolerance},
+    fitting::{
+        DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitMethod, fit_curves_with_tolerance,
+    },
     geometry::apply_geometry,
     jpeg::load_reference,
     registration::estimate_geometry,
@@ -37,6 +39,9 @@ pub(super) struct FitArgs {
     /// Fitting algorithm.
     #[arg(long, value_enum, default_value = "paired")]
     method: FitMethod,
+    /// Optimizer sampling downsampling factor (1 uses native resolution, 2 halves both dimensions).
+    #[arg(long, default_value_t = DEFAULT_DOWNSAMPLE)]
+    downsample: f64,
     /// Refit curves with the embedded retouch operations and gradients, keeping them in the DNG.
     #[arg(long, requires = "force")]
     preserve_edits: bool,
@@ -56,6 +61,10 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     ensure!(
         (0.0..0.5).contains(&args.trim),
         "--trim must be at least 0 and less than 0.5"
+    );
+    ensure!(
+        args.downsample.is_finite() && args.downsample >= 1.0,
+        "--downsample must be finite and at least 1"
     );
     let output_path = args
         .options
@@ -97,6 +106,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         args.max_control_points,
         method,
         args.control_point_tolerance,
+        args.downsample,
     )?;
     let mut settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
     if let Some(existing) = existing {
@@ -116,6 +126,9 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
             FitMethod::Optimize => "optimize",
         }
     );
+    if method == FitMethod::Optimize {
+        println!("Optimizer downsampling factor: {}", args.downsample);
+    }
     println!("Working space: ProPhoto RGB");
     match &settings.curves {
         CurveSet::Rgb { red, green, blue } => println!(
@@ -239,5 +252,51 @@ mod tests {
         };
         assert_eq!(args.max_control_points, Some(12));
         assert_eq!(args.control_point_tolerance, 8);
+    }
+
+    #[test]
+    fn optimizer_downsampling_defaults_to_half_resolution() {
+        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command");
+        };
+        assert_eq!(args.downsample, DEFAULT_DOWNSAMPLE);
+        assert_eq!(args.downsample, 2.0);
+
+        for (value, expected) in [("1", 1.0), ("1.5", 1.5)] {
+            let cli = Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--method",
+                "optimize",
+                "--downsample",
+                value,
+            ])
+            .unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command");
+            };
+            assert_eq!(args.downsample, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_downsampling_is_rejected_before_loading_images() {
+        for value in ["0", "0.5", "-1", "NaN", "inf"] {
+            let option = format!("--downsample={value}");
+            let cli =
+                Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg", &option])
+                    .unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command");
+            };
+            let error = run(args).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--downsample must be finite and at least 1"
+            );
+        }
     }
 }

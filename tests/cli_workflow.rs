@@ -242,6 +242,63 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
 }
 
 #[test]
+fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
+    let temp = with_fixtures(&["monochrome-negative.dng", "monochrome-reference.jpg"]);
+    let directory = temp.path();
+    let dng = directory.join("monochrome-negative.dng");
+    let original = load_dng(&dng).unwrap();
+
+    let half_resolution = run(
+        directory,
+        &[
+            "fit",
+            "monochrome-negative.dng",
+            "monochrome-reference.jpg",
+            "--method",
+            "optimize",
+            "--max-control-points",
+            "6",
+            "--output",
+            "half.jpg",
+        ],
+    );
+    assert!(half_resolution.contains("Optimizer downsampling factor: 2"));
+    let half_settings = inspect(directory, "monochrome-negative.dng");
+
+    let native_resolution = run(
+        directory,
+        &[
+            "fit",
+            "monochrome-negative.dng",
+            "monochrome-reference.jpg",
+            "--method",
+            "optimize",
+            "--max-control-points",
+            "6",
+            "--downsample",
+            "1",
+            "--force",
+            "--output",
+            "native.jpg",
+        ],
+    );
+    assert!(native_resolution.contains("Optimizer downsampling factor: 1"));
+    let native_settings = inspect(directory, "monochrome-negative.dng");
+    assert_ne!(half_settings.curves, native_settings.curves);
+    assert_eq!(half_settings.rotation, native_settings.rotation);
+    assert_eq!(half_settings.crop, native_settings.crop);
+    assert_eq!(
+        decoded_jpeg(&directory.join("half.jpg")).dimensions(),
+        original.dimensions()
+    );
+    assert_eq!(
+        decoded_jpeg(&directory.join("native.jpg")).dimensions(),
+        original.dimensions()
+    );
+    assert_eq!(load_dng(&dng).unwrap(), original);
+}
+
+#[test]
 fn monochrome_positive_fits_ascending_curve_and_renders() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path();
