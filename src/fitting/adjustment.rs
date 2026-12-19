@@ -3,7 +3,7 @@
 use super::{Curves, MatrixFit, Rgb, optimize};
 use crate::{
     bezier::PreparedBezier,
-    color::{ColorTransform, srgb_decode},
+    color::{ColorTransform, oklab, srgb_to_oklab},
     settings::CurveSet,
 };
 use anyhow::{Result, ensure};
@@ -256,7 +256,7 @@ impl Samples {
         )?;
         let labs: Vec<_> = encoded
             .iter()
-            .map(|rgb: &Rgb| optimize::oklab(rgb.map(srgb_decode)))
+            .map(|rgb: &Rgb| srgb_to_oklab(*rgb))
             .collect();
         let groups: Vec<_> = labs.iter().copied().map(color_group).collect();
         let mut counts = [0usize; COLOR_GROUPS];
@@ -329,29 +329,27 @@ impl Samples {
             PreparedBezier::new(&state.curves[1]).ok()?,
             PreparedBezier::new(&state.curves[2]).ok()?,
         ];
-        let delta: Vec<_> = self
-            .source
-            .iter()
-            .zip(&self.target)
-            .map(|(&source, &target)| {
-                let working = transform.to_working_rgb(source);
-                let mapped =
-                    std::array::from_fn(|channel| curves[channel].evaluate(working[channel]));
-                let actual = match self.method {
-                    MatrixFit::Perceptual => {
-                        optimize::oklab(transform.from_working_linear_rgb(mapped))
-                            .map(|value| value * 100.0)
-                    }
-                    MatrixFit::Rgb => transform
-                        .from_working_rgb(mapped)
-                        .map(|value| value * 255.0),
-                    MatrixFit::Off => {
-                        unreachable!("Disabled matrix fitting does not render trials")
-                    }
-                };
-                std::array::from_fn(|i| actual[i] - target[i])
-            })
-            .collect();
+        let delta: Vec<_> =
+            self.source
+                .iter()
+                .zip(&self.target)
+                .map(|(&source, &target)| {
+                    let working = transform.to_working_rgb(source);
+                    let mapped =
+                        std::array::from_fn(|channel| curves[channel].evaluate(working[channel]));
+                    let actual = match self.method {
+                        MatrixFit::Perceptual => oklab(transform.from_working_linear_rgb(mapped))
+                            .map(|value| value * 100.0),
+                        MatrixFit::Rgb => transform
+                            .from_working_rgb(mapped)
+                            .map(|value| value * 255.0),
+                        MatrixFit::Off => {
+                            unreachable!("Disabled matrix fitting does not render trials")
+                        }
+                    };
+                    std::array::from_fn(|i| actual[i] - target[i])
+                })
+                .collect();
         delta
             .iter()
             .flatten()

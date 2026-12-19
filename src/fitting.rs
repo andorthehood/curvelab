@@ -4,7 +4,7 @@ mod adjustment;
 mod optimize;
 mod simplify;
 
-use crate::color::{ColorTransform, PreparedTransform, is_monochrome, srgb_decode};
+use crate::color::{ColorTransform, PreparedTransform, is_monochrome, srgb8_to_oklab};
 use crate::geometry::{resize_pair, resize_reference};
 use crate::renderer::render_curves;
 use crate::settings::{CurveSet, Settings};
@@ -318,11 +318,7 @@ impl PreviewError {
 
 fn preview_error(image: &RgbImage, reference: &RgbImage) -> PreviewError {
     assert_eq!(image.dimensions(), reference.dimensions());
-    let lab = |rgb: &[u8]| {
-        optimize::oklab(std::array::from_fn(|i| {
-            srgb_decode(f64::from(rgb[i]) / 255.0)
-        }))
-    };
+    let lab = |rgb: &[u8]| srgb8_to_oklab([rgb[0], rgb[1], rgb[2]]);
     // Sum fixed-size chunks in order to make near-tie comparisons reproducible.
     let chunks: Vec<_> = image
         .as_raw()
