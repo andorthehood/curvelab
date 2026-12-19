@@ -21,8 +21,13 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
     let color = &settings.color;
     let transform = color.color_transform.prepare()?;
     let mut output = vec![0u8; scan.as_raw().len()];
-    match (color.curve_interpolation, &color.curves) {
-        (CurveInterpolation::PchipBezier, CurveSet::Rgb { red, green, blue }) => {
+    match &color.curves {
+        CurveSet::Rgb {
+            interpolation: CurveInterpolation::PchipBezier,
+            red,
+            green,
+            blue,
+        } => {
             let curves = [
                 PreparedBezier::new(red)?,
                 PreparedBezier::new(green)?,
@@ -48,7 +53,10 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
                     }
                 });
         }
-        (CurveInterpolation::PchipBezier, CurveSet::Monochrome { gray }) => {
+        CurveSet::Monochrome {
+            interpolation: CurveInterpolation::PchipBezier,
+            gray,
+        } => {
             ensure!(
                 is_monochrome(scan.as_raw()),
                 "Monochrome curves require a neutral input image"
@@ -117,11 +125,7 @@ mod tests {
             90.0,
             [0.25, 0.0, 0.75, 1.0],
             ColorTransform::prophoto(),
-            CurveSet::Rgb {
-                red: points.clone(),
-                green: points.clone(),
-                blue: points,
-            },
+            CurveSet::rgb(points.clone(), points.clone(), points),
         );
         let rendered = render(&scan, &settings, None).unwrap();
         assert_eq!(rendered.dimensions(), (2, 6));
@@ -147,9 +151,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 1.0, 1.0],
             ColorTransform::prophoto(),
-            CurveSet::Monochrome {
-                gray: vec![[0.0, 1.0], [1.0, 0.0]],
-            },
+            CurveSet::monochrome(vec![[0.0, 1.0], [1.0, 0.0]]),
         );
         let output = render(&scan, &settings, None).unwrap();
         assert!(is_monochrome(output.as_raw()));
@@ -166,9 +168,7 @@ mod tests {
             90.0,
             [0.0, 0.0, 1.0, 1.0],
             ColorTransform::prophoto(),
-            CurveSet::Monochrome {
-                gray: vec![[0.0, 0.0], [1.0, 1.0]],
-            },
+            CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
         let full = render(&scan, &settings, None).unwrap();
         settings.crop = [0.0, 0.0, 1.0, 0.5];
@@ -200,9 +200,7 @@ mod tests {
             90.0,
             [0.0, 0.0, 1.0, 0.5],
             ColorTransform::prophoto(),
-            CurveSet::Monochrome {
-                gray: vec![[0.0, 1.0], [1.0, 0.0]],
-            },
+            CurveSet::monochrome(vec![[0.0, 1.0], [1.0, 0.0]]),
         );
         settings
             .retouches
@@ -257,9 +255,7 @@ mod tests {
             0.0,
             [0.5, 0.0, 1.0, 1.0],
             ColorTransform::prophoto(),
-            CurveSet::Monochrome {
-                gray: vec![[0.0, 0.0], [1.0, 1.0]],
-            },
+            CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
         let before = render(&scan, &settings, None).unwrap();
         settings.retouches.push(RetouchOperation::Heal(RetouchSpot {
@@ -300,9 +296,7 @@ mod tests {
             0.0,
             [0.0, 0.0, 0.5, 1.0],
             ColorTransform::prophoto(),
-            CurveSet::Monochrome {
-                gray: vec![[0.0, 0.0], [1.0, 1.0]],
-            },
+            CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
         let before = render(&scan, &settings, None).unwrap();
         let clone = |source_x: f64, destination_x: f64| {

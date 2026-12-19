@@ -401,8 +401,10 @@ fn baseline_limits(maximum: usize, uncapped: bool, method: FitMethod) -> Vec<usi
 
 fn largest_curve(curves: &CurveSet) -> usize {
     match curves {
-        CurveSet::Rgb { red, green, blue } => red.len().max(green.len()).max(blue.len()),
-        CurveSet::Monochrome { gray } => gray.len(),
+        CurveSet::Rgb {
+            red, green, blue, ..
+        } => red.len().max(green.len()).max(blue.len()),
+        CurveSet::Monochrome { gray, .. } => gray.len(),
     }
 }
 
@@ -455,7 +457,7 @@ fn initial_curves(
             |pixel| working.reference_gray_to_working(f64::from(pixel[0]) / 255.0),
         )?;
         let gray = fit_paired_channel(source, target, points);
-        return Ok(CurveSet::Monochrome { gray });
+        return Ok(CurveSet::monochrome(gray));
     }
 
     let (source, target) = paired_samples(
@@ -481,7 +483,7 @@ fn initial_curves(
         })
         .collect::<Vec<_>>();
     let [red, green, blue]: Curves = channels.try_into().expect("Exactly three RGB channels");
-    Ok(CurveSet::Rgb { red, green, blue })
+    Ok(CurveSet::rgb(red, green, blue))
 }
 
 struct FittedCurves {
@@ -508,16 +510,18 @@ fn finish_fit(
         }
     };
     let (curves, score) = match dense {
-        CurveSet::Monochrome { gray } => {
+        CurveSet::Monochrome { gray, .. } => {
             let mut gray = simplify(gray)?;
             let score = if method == FitMethod::Optimize {
                 optimize::refine_gray(scan, reference, &mut gray, trim, working)?
             } else {
                 0.0
             };
-            (CurveSet::Monochrome { gray }, score)
+            (CurveSet::monochrome(gray), score)
         }
-        CurveSet::Rgb { red, green, blue } => {
+        CurveSet::Rgb {
+            red, green, blue, ..
+        } => {
             let channels = [red, green, blue]
                 .into_par_iter()
                 .map(|curve| simplify(curve))
@@ -529,7 +533,7 @@ fn finish_fit(
                 0.0
             };
             let [red, green, blue] = channels;
-            (CurveSet::Rgb { red, green, blue }, score)
+            (CurveSet::rgb(red, green, blue), score)
         }
     };
     Ok(FittedCurves { curves, score })
@@ -791,11 +795,7 @@ mod tests {
             ])
         });
         let identity = vec![[0.0, 0.0], [1.0, 1.0]];
-        let curves = CurveSet::Rgb {
-            red: identity.clone(),
-            green: identity.clone(),
-            blue: identity,
-        };
+        let curves = CurveSet::rgb(identity.clone(), identity.clone(), identity);
         let baseline = ColorTransform::new(WorkingColorSpace::LinearSrgb);
         let mut adjusted = baseline.clone();
         adjusted.input_adjustment_matrix = [[0.8, 0.2, 0.0], [0.0, 0.9, 0.1], [0.1, 0.0, 0.9]];
@@ -1055,7 +1055,10 @@ mod tests {
             },
         )
         .unwrap();
-        let CurveSet::Rgb { red, green, blue } = &curves else {
+        let CurveSet::Rgb {
+            red, green, blue, ..
+        } = &curves
+        else {
             panic!("Color images should fit independent channel curves");
         };
         for (channel, curve) in [red, green, blue].into_iter().enumerate() {
@@ -1113,7 +1116,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let CurveSet::Monochrome { gray } = curves else {
+                let CurveSet::Monochrome { gray, .. } = curves else {
                     panic!("Pure monochrome images should fit one intensity curve");
                 };
                 assert_curve_direction(&gray, ascending);
@@ -1161,7 +1164,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let CurveSet::Rgb { red, green, blue } = curves else {
+                let CurveSet::Rgb {
+                    red, green, blue, ..
+                } = curves
+                else {
                     panic!("Color images should fit independent channel curves");
                 };
                 for (curve, ascending) in [red, green, blue].iter().zip(ascending) {

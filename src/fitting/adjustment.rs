@@ -35,7 +35,7 @@ struct State {
 impl State {
     fn settings_pair(&self) -> (CurveSet, ColorTransform) {
         let [red, green, blue] = self.curves.clone();
-        (CurveSet::Rgb { red, green, blue }, self.transform.clone())
+        (CurveSet::rgb(red, green, blue), self.transform.clone())
     }
 
     fn coefficients(&self) -> [f64; 6] {
@@ -628,7 +628,10 @@ pub(super) fn candidates(
     curves: &CurveSet,
     method: MatrixFit,
 ) -> Result<Vec<(CurveSet, ColorTransform)>> {
-    let CurveSet::Rgb { red, green, blue } = curves else {
+    let CurveSet::Rgb {
+        red, green, blue, ..
+    } = curves
+    else {
         return Ok(Vec::new());
     };
     if method == MatrixFit::Off {
@@ -727,7 +730,7 @@ mod tests {
             )
         });
         let [red, green, blue] = points.clone();
-        let curves = CurveSet::Rgb { red, green, blue };
+        let curves = CurveSet::rgb(red, green, blue);
         let scoring = Samples::new(&scan, &reference, 0.0, MatrixFit::Rgb).unwrap();
         let error = |transform: &ColorTransform, curves: Curves| {
             scoring
@@ -753,7 +756,10 @@ mod tests {
                     transform.input_adjustment_matrix,
                     base.input_adjustment_matrix
                 );
-                let CurveSet::Rgb { red, green, blue } = fit else {
+                let CurveSet::Rgb {
+                    red, green, blue, ..
+                } = fit
+                else {
                     panic!("expected RGB curves")
                 };
                 let candidate = [red, green, blue];
@@ -813,19 +819,13 @@ mod tests {
         let reference = RgbImage::new(2, 2);
         let base = ColorTransform::prophoto();
         let points = vec![[0.0, 0.0], [1.0, 1.0]];
-        let gray = CurveSet::Monochrome {
-            gray: points.clone(),
-        };
+        let gray = CurveSet::monochrome(points.clone());
         assert!(
             candidates(&scan, &reference, 0.0, &base, &gray, MatrixFit::Perceptual)
                 .unwrap()
                 .is_empty()
         );
-        let rgb = CurveSet::Rgb {
-            red: points.clone(),
-            green: points.clone(),
-            blue: points,
-        };
+        let rgb = CurveSet::rgb(points.clone(), points.clone(), points);
         assert!(
             candidates(&scan, &reference, 0.0, &base, &rgb, MatrixFit::Off)
                 .unwrap()

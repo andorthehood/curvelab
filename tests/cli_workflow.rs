@@ -97,11 +97,11 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
         90.0,
         [0.1, 0.2, 0.9, 0.8],
         ColorTransform::new(WorkingColorSpace::DisplayP3),
-        CurveSet::Rgb {
-            red: vec![[0.0, 1.0], [0.3, 0.7], [1.0, 0.0]],
-            green: vec![[0.0, 1.0], [0.5, 0.8], [1.0, 0.0]],
-            blue: vec![[0.0, 1.0], [1.0, 0.0]],
-        },
+        CurveSet::rgb(
+            vec![[0.0, 1.0], [0.3, 0.7], [1.0, 0.0]],
+            vec![[0.0, 1.0], [0.5, 0.8], [1.0, 0.0]],
+            vec![[0.0, 1.0], [1.0, 0.0]],
+        ),
     );
     source_settings
         .color
@@ -189,11 +189,11 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
         .color
         .color_transform
         .input_adjustment_matrix[0] = [0.8, 0.1, 0.1];
-    source_settings.color.curves = CurveSet::Rgb {
-        red: vec![[0.0, 0.0], [1.0, 0.9]],
-        green: vec![[0.0, 0.0], [1.0, 0.8]],
-        blue: vec![[0.0, 0.0], [1.0, 0.7]],
-    };
+    source_settings.color.curves = CurveSet::rgb(
+        vec![[0.0, 0.0], [1.0, 0.9]],
+        vec![[0.0, 0.0], [1.0, 0.8]],
+        vec![[0.0, 0.0], [1.0, 0.7]],
+    );
     write_settings(&source, &source_settings, true).unwrap();
     let source_bytes = fs::read(&source).unwrap();
     run(
@@ -219,6 +219,30 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
     );
 
     let bytes = fs::read(&destination).unwrap();
+    let output = run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "monochrome-negative.dng",
+            "--keys",
+            "color.curves.interpolation",
+        ],
+    );
+    assert!(output.contains("already up to date"));
+    assert!(
+        run_failure(
+            directory,
+            &[
+                "copy-settings",
+                "color-negative.dng",
+                "monochrome-negative.dng",
+                "--keys",
+                "color.curve_interpolation",
+            ],
+        )
+        .contains("Unknown source settings key")
+    );
     run_failure(
         directory,
         &[
@@ -264,11 +288,7 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
         0.0,
         [0.0, 0.0, 1.0, 1.0],
         ColorTransform::prophoto(),
-        CurveSet::Rgb {
-            red: identity.clone(),
-            green: identity.clone(),
-            blue: identity,
-        },
+        CurveSet::rgb(identity.clone(), identity.clone(), identity),
     );
     fresh_expected.color.color_transform.input_adjustment_matrix = source_settings
         .color
@@ -547,7 +567,7 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
     assert_eq!(settings.version, SETTINGS_VERSION);
     assert_eq!(settings.rotation, 0.0);
     assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
-    let CurveSet::Monochrome { gray } = &settings.color.curves else {
+    let CurveSet::Monochrome { gray, .. } = &settings.color.curves else {
         panic!("Expected a monochrome curve");
     };
     assert!(gray.first().unwrap()[1] > gray.last().unwrap()[1]);
@@ -677,7 +697,7 @@ fn monochrome_positive_fits_ascending_curve_and_renders() {
         ],
     );
     let settings = inspect(directory, "positive.dng");
-    let CurveSet::Monochrome { gray } = &settings.color.curves else {
+    let CurveSet::Monochrome { gray, .. } = &settings.color.curves else {
         panic!("Expected a monochrome curve");
     };
     assert!(gray.first().unwrap()[1] < gray.last().unwrap()[1]);
