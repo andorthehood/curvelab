@@ -52,7 +52,6 @@ pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage
                 is_monochrome(scan.as_raw()),
                 "Monochrome curves require a neutral input image"
             );
-            settings.color_transform.validate_neutral_axis()?;
             let curve = PreparedBezier::new(gray)?;
             scan.as_raw()
                 .par_chunks_exact(3)

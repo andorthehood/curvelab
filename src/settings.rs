@@ -338,7 +338,6 @@ impl Settings {
                 }
             }
             CurveSet::Monochrome { gray } => {
-                self.color_transform.validate_neutral_axis()?;
                 PreparedBezier::new(gray).context("Invalid gray curve")?;
             }
         }
@@ -814,8 +813,46 @@ mod tests {
         value["curves"]["red"] = serde_json::json!([[0.0, 0.0], [1.0, 1.0]]);
         assert!(Settings::from_json(&value.to_string()).is_err());
 
-        settings.color_transform.matrix[0][0] += 0.1;
+        settings.color_transform.adjustment_matrix[0][0] += 0.1;
         assert!(settings.to_json().is_err());
+    }
+
+    #[test]
+    fn named_working_space_and_adjustment_are_required() {
+        use crate::color::WorkingColorSpace;
+
+        let mut settings = identity_settings();
+        settings.color_transform = ColorTransform::new(WorkingColorSpace::DisplayP3);
+        settings.color_transform.adjustment_matrix =
+            [[0.98, 0.02, 0.0], [0.01, 0.99, 0.0], [0.0, 0.0, 1.0]];
+        let json = settings.to_json().unwrap();
+        assert_eq!(Settings::from_json(&json).unwrap(), settings);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["color_transform"]["working_color_space"],
+            "display_p3"
+        );
+        assert_eq!(value["color_transform"].as_object().unwrap().len(), 2);
+
+        let mut missing = value.clone();
+        missing["color_transform"]
+            .as_object_mut()
+            .unwrap()
+            .remove("adjustment_matrix");
+        assert!(Settings::from_json(&missing.to_string()).is_err());
+
+        let mut unknown = value.clone();
+        unknown["color_transform"]["working_color_space"] = serde_json::json!("custom");
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
+
+        let mut legacy = value;
+        legacy["color_transform"] = serde_json::json!({
+            "matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            "gamma": 1.8,
+            "linear_threshold": 0.001953125,
+            "linear_scale": 16.0
+        });
+        assert!(Settings::from_json(&legacy.to_string()).is_err());
     }
 
     #[test]

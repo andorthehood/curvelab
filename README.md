@@ -1,6 +1,6 @@
 # CurveLab
 
-A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in ProPhoto RGB, stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution. The library exposes the same pipeline for a future image editor.
+A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in a selectable RGB working space (ProPhoto RGB by default), stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution. The library exposes the same pipeline for a future image editor.
 
 CurveLab currently accepts linear RGB and monochrome DNGs from scanners or cameras. Camera mosaic DNGs require demosaicing first; built-in demosaicing is a future addition.
 
@@ -98,7 +98,11 @@ The refit uses the current CurveLab retouches and gradients on the uncropped lin
 Automatic fitting works with both positives and negatives. It determines the direction of each curve from corresponding pixels in the DNG and reference image.
 
 - `paired` (default) estimates monotonic curves from corresponding pixels after alignment.
-- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. It gives uncommon hue and lightness combinations more weight while retaining the whole image's color fidelity. No extra correction parameters are stored.
+- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. It gives uncommon hue and lightness combinations more weight while retaining the whole image's color fidelity.
+
+Select the curve working space with `--working-color-space prophoto-rgb` (the default), `adobe-rgb`, `display-p3`, `rec2020`, or `linear-srgb`. The reference colors and rendered JPEG use sRGB in every case.
+
+With `--method optimize`, the optional `--optimize-matrix` flag jointly refines the relative adjustment matrix and the selected RGB curve anchors. The adjustment starts at identity and the optimizer favors small departures while preserving the neutral gray axis. The fitted matrix and curve coordinates are embedded together. Monochrome fits use the standard working-space transfer function and keep the identity adjustment.
 
 The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding pixel pairs, selected reproducibly from the aligned images. `--downsample` sets the optimizer sampling factor, with a default of 2 that halves each dimension of the smaller aligned image. The factor can be fractional and must be at least 1. Use `--downsample 1` to sample at native resolution. In that case, when the images have different resolutions, optimization samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image.
 
@@ -132,14 +136,12 @@ Version 1 requires the interpolation method, display color space, geometry, work
   "rotation": 0.35,
   "crop": [0.04, 0.12, 0.90, 0.94],
   "color_transform": {
-    "matrix": [
-      [0.5292769776226118, 0.330154501978493, 0.1405685203988956],
-      [0.09836585954044923, 0.8734707129069618, 0.028163427552589018],
-      [0.016875340921386848, 0.11765941425612084, 0.8654652448224923]
-    ],
-    "gamma": 1.8,
-    "linear_threshold": 0.001953125,
-    "linear_scale": 16.0
+    "working_color_space": "prophoto_rgb",
+    "adjustment_matrix": [
+      [1, 0, 0],
+      [0, 1, 0],
+      [0, 0, 1]
+    ]
   },
   "curves": {
     "mode": "rgb",
@@ -161,7 +163,9 @@ For monochrome settings, the `curves` object has this form:
 }
 ```
 
-The matrix converts normalized linear RGB (interpreted as linear sRGB) into linear ProPhoto RGB using D65-to-D50 Bradford adaptation. The gamma and linear toe parameters encode the curve coordinates. After the curves, the renderer reverses the working encoding, applies the inverse matrix, and encodes sRGB. Out-of-gamut RGB values are clipped to the valid range. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code).
+The named working space defines the standard color conversion and transfer function. CurveLab interprets normalized linear DNG samples as linear sRGB. It converts them to linear working RGB, multiplies by `adjustment_matrix`, then applies the working-space transfer function to obtain the curve coordinates. After the curves, the renderer reverses the transfer function and both matrices, then encodes sRGB. The identity adjustment uses the standard working space. Adjustments must be finite, invertible and preserve neutral gray (each row sums to 1). Values outside the supported channel range are clipped.
+
+ProPhoto RGB uses D50 Bradford adaptation and its standard 1.8 gamma with a linear toe. Adobe RGB (1998) uses its 563/256 gamma, Display P3 uses the sRGB transfer function, Rec. 2020 uses the BT.2020-2 transfer function, and linear sRGB uses linear coordinates. See the [standard color conversion formulas](https://www.w3.org/TR/css-color-4/#color-conversion-code) and [BT.2020-2 specification](https://www.itu.int/rec/R-REC-BT.2020-2-201510-I).
 
 Monochrome mode uses the neutral gray axis of the same working-space transfer function. Its matrix must preserve neutral gray, and the renderer applies the single intensity curve to a neutral input image and produces equal sRGB channels.
 

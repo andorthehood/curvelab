@@ -5,6 +5,7 @@ use std::{
 };
 
 use curvelab::{
+    color::{ColorTransform, WorkingColorSpace},
     embedded::write_settings,
     jpeg::save_jpeg,
     scan::load_dng,
@@ -93,6 +94,10 @@ fn color_negative_fit_migrate_refit_and_render() {
     );
     let fitted = inspect(directory, "color-negative.dng");
     assert_eq!(fitted.version, SETTINGS_VERSION);
+    assert_eq!(
+        fitted.color_transform,
+        ColorTransform::new(WorkingColorSpace::ProPhotoRgb)
+    );
     assert_eq!(fitted.rotation, 0.0);
     assert_eq!(fitted.crop, [0.0, 0.0, 1.0, 1.0]);
     assert!(matches!(fitted.curves, CurveSet::Rgb { .. }));
@@ -183,6 +188,103 @@ fn color_negative_fit_migrate_refit_and_render() {
     assert!(
         refitted_error < initial_error,
         "refitting did not improve reference error: {initial_error:.3} → {refitted_error:.3}"
+    );
+}
+
+#[test]
+fn fits_and_renders_in_each_named_working_space() {
+    let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
+    let directory = temp.path();
+    let source = directory.join("color-negative.dng");
+    for (name, space) in [
+        ("prophoto-rgb", WorkingColorSpace::ProPhotoRgb),
+        ("adobe-rgb", WorkingColorSpace::AdobeRgb),
+        ("display-p3", WorkingColorSpace::DisplayP3),
+        ("rec2020", WorkingColorSpace::Rec2020),
+        ("linear-srgb", WorkingColorSpace::LinearSrgb),
+    ] {
+        let dng = format!("{name}.dng");
+        fs::copy(&source, directory.join(&dng)).unwrap();
+        run(
+            directory,
+            &[
+                "fit",
+                &dng,
+                "color-reference.jpg",
+                "--method",
+                "optimize",
+                "--working-color-space",
+                name,
+                "--max-control-points",
+                "4",
+                "--output",
+                "fitted.jpg",
+                "--force",
+            ],
+        );
+        let mut settings = inspect(directory, &dng);
+        assert_eq!(settings.color_transform, ColorTransform::new(space));
+        run(
+            directory,
+            &["render", &dng, "--output", "rendered.jpg", "--force"],
+        );
+        let fitted = decoded_jpeg(&directory.join("fitted.jpg"));
+        assert_eq!(fitted, decoded_jpeg(&directory.join("rendered.jpg")));
+        assert_eq!(fitted.dimensions(), (384, 256));
+
+        if space == WorkingColorSpace::DisplayP3 {
+            settings.color_transform.adjustment_matrix[0] = [0.98, 0.02, 0.0];
+            write_settings(&directory.join(&dng), &settings, true).unwrap();
+            assert_eq!(inspect(directory, &dng), settings);
+            run(
+                directory,
+                &["render", &dng, "--output", "rendered.jpg", "--force"],
+            );
+            let adjusted = decoded_jpeg(&directory.join("rendered.jpg"));
+            assert_eq!(adjusted.dimensions(), fitted.dimensions());
+            assert_ne!(adjusted, fitted);
+        }
+    }
+}
+
+#[test]
+fn optimized_adjustment_is_embedded_and_used_for_rendering() {
+    let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
+    let directory = temp.path();
+    run(
+        directory,
+        &[
+            "fit",
+            "color-negative.dng",
+            "color-reference.jpg",
+            "--method",
+            "optimize",
+            "--working-color-space",
+            "prophoto-rgb",
+            "--optimize-matrix",
+            "--max-control-points",
+            "4",
+            "--output",
+            "fitted.jpg",
+        ],
+    );
+    let settings = inspect(directory, "color-negative.dng");
+    assert_eq!(
+        settings.color_transform.working_color_space,
+        WorkingColorSpace::ProPhotoRgb
+    );
+    settings.validate().unwrap();
+    let CurveSet::Rgb { red, green, blue } = &settings.curves else {
+        panic!("Expected RGB curves");
+    };
+    assert!([red, green, blue].iter().all(|points| points.len() <= 4));
+    run(
+        directory,
+        &["render", "color-negative.dng", "--output", "rendered.jpg"],
+    );
+    assert_eq!(
+        decoded_jpeg(&directory.join("fitted.jpg")),
+        decoded_jpeg(&directory.join("rendered.jpg"))
     );
 }
 
