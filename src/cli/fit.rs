@@ -151,7 +151,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     if method == FitMethod::Optimize {
         println!("Optimizer downsampling factor: {}", args.downsample);
     }
-    let matrix_status = if settings.color_transform.input_adjustment_matrix
+    let matrix_status = if settings.color.color_transform.input_adjustment_matrix
         == fit_options.color_transform.input_adjustment_matrix
     {
         "identity retained"
@@ -168,9 +168,9 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     );
     println!(
         "Working space: {}",
-        settings.color_transform.working_color_space.label()
+        settings.color.color_transform.working_color_space.label()
     );
-    match &settings.curves {
+    match &settings.color.curves {
         CurveSet::Rgb { red, green, blue } => println!(
             "Control points: red {}, green {}, blue {}",
             red.len(),

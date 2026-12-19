@@ -44,6 +44,19 @@ fn run(directory: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn run_failure(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_curvelab"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "curvelab {args:?} unexpectedly succeeded"
+    );
+    String::from_utf8(output.stderr).unwrap()
+}
+
 fn inspect(directory: &Path, dng: &str) -> Settings {
     Settings::from_json(&run(directory, &["inspect", dng])).unwrap()
 }
@@ -73,6 +86,215 @@ fn assert_reference_match(actual: &RgbImage, reference: &RgbImage, tolerance: f6
 }
 
 #[test]
+fn copy_settings_copies_only_selected_keys_and_preserves_images() {
+    let temp = with_fixtures(&["color-negative.dng", "monochrome-negative.dng"]);
+    let directory = temp.path();
+    let source = directory.join("color-negative.dng");
+    let destination = directory.join("monochrome-negative.dng");
+    let source_image = load_dng(&source).unwrap();
+    let destination_image = load_dng(&destination).unwrap();
+    let mut source_settings = Settings::new(
+        90.0,
+        [0.1, 0.2, 0.9, 0.8],
+        ColorTransform::new(WorkingColorSpace::DisplayP3),
+        CurveSet::Rgb {
+            red: vec![[0.0, 1.0], [0.3, 0.7], [1.0, 0.0]],
+            green: vec![[0.0, 1.0], [0.5, 0.8], [1.0, 0.0]],
+            blue: vec![[0.0, 1.0], [1.0, 0.0]],
+        },
+    );
+    source_settings
+        .color
+        .color_transform
+        .input_adjustment_matrix[0] = [0.9, 0.1, 0.0];
+    source_settings
+        .retouches
+        .push(RetouchOperation::Clone(RetouchSpot {
+            source: [0.2, 0.2],
+            mask: RetouchMask::Ellipse {
+                destination: [0.4, 0.5],
+                radius: [0.04, 0.03],
+            },
+            feather: 0.25,
+            opacity: 0.75,
+        }));
+    source_settings.gradients.push(Gradient {
+        mask: GradientMask::Linear {
+            zero: [0.2, 0.2],
+            full: [0.5, 0.4],
+        },
+        exposure_stops: 0.4,
+    });
+    write_settings(&source, &source_settings, false).unwrap();
+    let source_bytes = fs::read(&source).unwrap();
+
+    run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "monochrome-negative.dng",
+        ],
+    );
+    let copied = inspect(directory, "monochrome-negative.dng");
+    assert_eq!(copied.color, source_settings.color);
+    assert_eq!(copied.version, SETTINGS_VERSION);
+    assert_eq!(copied.rotation, 0.0);
+    assert_eq!(copied.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert!(copied.retouches.is_empty());
+    assert!(copied.gradients.is_empty());
+    assert_eq!(load_dng(&destination).unwrap(), destination_image);
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert!(!directory.join("monochrome-negative.matched.jpg").exists());
+
+    // Both an identical copy and a refused overwrite leave the destination intact.
+    let bytes = fs::read(&destination).unwrap();
+    let modified = fs::metadata(&destination).unwrap().modified().unwrap();
+    let output = run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "monochrome-negative.dng",
+        ],
+    );
+    assert!(output.contains("already up to date"));
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    assert_eq!(
+        fs::metadata(&destination).unwrap().modified().unwrap(),
+        modified
+    );
+
+    let mut geometry_args = vec![
+        "copy-settings",
+        "color-negative.dng",
+        "monochrome-negative.dng",
+        "--keys",
+        "color,crop",
+        "--keys",
+        "rotation",
+    ];
+    assert!(run_failure(directory, &geometry_args).contains("--force"));
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    geometry_args.push("--force");
+    run(directory, &geometry_args);
+    let mut expected = copied;
+    expected.crop = source_settings.crop;
+    expected.rotation = source_settings.rotation;
+    assert_eq!(inspect(directory, "monochrome-negative.dng"), expected);
+
+    // A nested selector updates the matrix independently of the profile.
+    source_settings.color.color_transform = ColorTransform::new(WorkingColorSpace::AdobeRgb);
+    source_settings
+        .color
+        .color_transform
+        .input_adjustment_matrix[0] = [0.8, 0.1, 0.1];
+    source_settings.color.curves = CurveSet::Rgb {
+        red: vec![[0.0, 0.0], [1.0, 0.9]],
+        green: vec![[0.0, 0.0], [1.0, 0.8]],
+        blue: vec![[0.0, 0.0], [1.0, 0.7]],
+    };
+    write_settings(&source, &source_settings, true).unwrap();
+    let source_bytes = fs::read(&source).unwrap();
+    run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "monochrome-negative.dng",
+            "--keys",
+            "color.curves,color.color_transform.input_adjustment_matrix",
+            "--force",
+        ],
+    );
+    expected.color.curves = source_settings.color.curves.clone();
+    expected.color.color_transform.input_adjustment_matrix = source_settings
+        .color
+        .color_transform
+        .input_adjustment_matrix;
+    assert_eq!(inspect(directory, "monochrome-negative.dng"), expected);
+    assert_eq!(
+        expected.color.color_transform.working_color_space,
+        WorkingColorSpace::DisplayP3
+    );
+
+    let bytes = fs::read(&destination).unwrap();
+    run_failure(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "monochrome-negative.dng",
+            "--keys",
+            "color.curves.red.0",
+            "--force",
+        ],
+    );
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(load_dng(&source).unwrap(), source_image);
+    assert_eq!(load_dng(&destination).unwrap(), destination_image);
+    run(
+        directory,
+        &[
+            "render",
+            "monochrome-negative.dng",
+            "--output",
+            "copied.jpg",
+        ],
+    );
+    assert!(directory.join("copied.jpg").is_file());
+
+    // A single nested key can initialize an untouched DNG with sensible defaults.
+    let fresh = directory.join("fresh.dng");
+    fs::copy(fixture_directory().join("color-negative.dng"), &fresh).unwrap();
+    let fresh_image = load_dng(&fresh).unwrap();
+    run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "fresh.dng",
+            "--keys",
+            "color.color_transform.input_adjustment_matrix",
+        ],
+    );
+    let identity = vec![[0.0, 0.0], [1.0, 1.0]];
+    let mut fresh_expected = Settings::new(
+        0.0,
+        [0.0, 0.0, 1.0, 1.0],
+        ColorTransform::prophoto(),
+        CurveSet::Rgb {
+            red: identity.clone(),
+            green: identity.clone(),
+            blue: identity,
+        },
+    );
+    fresh_expected.color.color_transform.input_adjustment_matrix = source_settings
+        .color
+        .color_transform
+        .input_adjustment_matrix;
+    assert_eq!(inspect(directory, "fresh.dng"), fresh_expected);
+
+    run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "fresh.dng",
+            "--keys",
+            "retouches,gradients",
+            "--force",
+        ],
+    );
+    fresh_expected.retouches = source_settings.retouches.clone();
+    fresh_expected.gradients = source_settings.gradients.clone();
+    assert_eq!(inspect(directory, "fresh.dng"), fresh_expected);
+    assert_eq!(load_dng(&fresh).unwrap(), fresh_image);
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+}
+
+#[test]
 fn color_negative_fit_migrate_refit_and_render() {
     let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
     let directory = temp.path();
@@ -95,12 +317,12 @@ fn color_negative_fit_migrate_refit_and_render() {
     let fitted = inspect(directory, "color-negative.dng");
     assert_eq!(fitted.version, SETTINGS_VERSION);
     assert_eq!(
-        fitted.color_transform,
+        fitted.color.color_transform,
         ColorTransform::new(WorkingColorSpace::ProPhotoRgb)
     );
     assert_eq!(fitted.rotation, 0.0);
     assert_eq!(fitted.crop, [0.0, 0.0, 1.0, 1.0]);
-    assert!(matches!(fitted.curves, CurveSet::Rgb { .. }));
+    assert!(matches!(fitted.color.curves, CurveSet::Rgb { .. }));
     assert!(fitted.retouches.is_empty());
     assert!(fitted.gradients.is_empty());
 
@@ -131,7 +353,7 @@ fn color_negative_fit_migrate_refit_and_render() {
     }];
     assert_eq!(migrated.retouches, expected_retouches);
     assert_eq!(migrated.gradients, expected_gradients);
-    assert_eq!(migrated.curves, fitted.curves);
+    assert_eq!(migrated.color.curves, fitted.color.curves);
     assert_eq!(migrated.crop, fitted.crop);
     assert_eq!(migrated.rotation, fitted.rotation);
 
@@ -161,7 +383,7 @@ fn color_negative_fit_migrate_refit_and_render() {
     assert_eq!(refitted.gradients, expected_gradients);
     assert_eq!(refitted.crop, fitted.crop);
     assert_eq!(refitted.rotation, fitted.rotation);
-    assert!(matches!(refitted.curves, CurveSet::Rgb { .. }));
+    assert!(matches!(refitted.color.curves, CurveSet::Rgb { .. }));
 
     let embedded_bytes = fs::read(&dng).unwrap();
     run(
@@ -226,7 +448,7 @@ fn fits_and_renders_in_each_named_working_space() {
         );
         assert!(fitted_output.contains("Matrix fit: off (identity retained)"));
         let mut settings = inspect(directory, &dng);
-        assert_eq!(settings.color_transform, ColorTransform::new(space));
+        assert_eq!(settings.color.color_transform, ColorTransform::new(space));
         run(
             directory,
             &["render", &dng, "--output", "rendered.jpg", "--force"],
@@ -236,7 +458,7 @@ fn fits_and_renders_in_each_named_working_space() {
         assert_eq!(fitted.dimensions(), (384, 256));
 
         if space == WorkingColorSpace::DisplayP3 {
-            settings.color_transform.input_adjustment_matrix[0] = [0.98, 0.02, 0.0];
+            settings.color.color_transform.input_adjustment_matrix[0] = [0.98, 0.02, 0.0];
             write_settings(&directory.join(&dng), &settings, true).unwrap();
             assert_eq!(inspect(directory, &dng), settings);
             run(
@@ -278,11 +500,11 @@ fn optimized_matrix_fits_round_trip_through_embedded_settings() {
         let settings = inspect(directory, &dng);
         assert_eq!(settings.version, SETTINGS_VERSION);
         assert_eq!(
-            settings.color_transform.working_color_space,
+            settings.color.color_transform.working_color_space,
             WorkingColorSpace::ProPhotoRgb
         );
-        assert!(matches!(settings.curves, CurveSet::Rgb { .. }));
-        let expected_status = if settings.color_transform == identity {
+        assert!(matches!(settings.color.curves, CurveSet::Rgb { .. }));
+        let expected_status = if settings.color.color_transform == identity {
             "identity retained"
         } else {
             "adjustment accepted"
@@ -325,7 +547,7 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
     assert_eq!(settings.version, SETTINGS_VERSION);
     assert_eq!(settings.rotation, 0.0);
     assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
-    let CurveSet::Monochrome { gray } = &settings.curves else {
+    let CurveSet::Monochrome { gray } = &settings.color.curves else {
         panic!("Expected a monochrome curve");
     };
     assert!(gray.first().unwrap()[1] > gray.last().unwrap()[1]);
@@ -380,7 +602,10 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
     assert!(half_resolution.contains("Optimizer downsampling factor: 2"));
     assert!(half_resolution.contains("Matrix fit: perceptual (identity retained)"));
     let half_settings = inspect(directory, "monochrome-negative.dng");
-    assert_eq!(half_settings.color_transform, ColorTransform::prophoto());
+    assert_eq!(
+        half_settings.color.color_transform,
+        ColorTransform::prophoto()
+    );
 
     let native_resolution = run(
         directory,
@@ -402,8 +627,11 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
     assert!(native_resolution.contains("Optimizer downsampling factor: 1"));
     assert!(native_resolution.contains("Matrix fit: perceptual (identity retained)"));
     let native_settings = inspect(directory, "monochrome-negative.dng");
-    assert_eq!(native_settings.color_transform, ColorTransform::prophoto());
-    assert_ne!(half_settings.curves, native_settings.curves);
+    assert_eq!(
+        native_settings.color.color_transform,
+        ColorTransform::prophoto()
+    );
+    assert_ne!(half_settings.color.curves, native_settings.color.curves);
     assert_eq!(half_settings.rotation, native_settings.rotation);
     assert_eq!(half_settings.crop, native_settings.crop);
     assert_eq!(
@@ -449,7 +677,7 @@ fn monochrome_positive_fits_ascending_curve_and_renders() {
         ],
     );
     let settings = inspect(directory, "positive.dng");
-    let CurveSet::Monochrome { gray } = &settings.curves else {
+    let CurveSet::Monochrome { gray } = &settings.color.curves else {
         panic!("Expected a monochrome curve");
     };
     assert!(gray.first().unwrap()[1] < gray.last().unwrap()[1]);

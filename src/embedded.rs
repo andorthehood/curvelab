@@ -1,5 +1,6 @@
 //! CurveLab's document-level XMP property stores the complete settings JSON.
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Metadata, OpenOptions},
     ops::Range,
     path::Path,
@@ -10,8 +11,11 @@ use roxmltree::{Document, Node};
 use tempfile::Builder;
 
 use crate::{
-    settings::Settings,
-    tiff_xmp::{read_packet, write_packet},
+    color::ColorTransform,
+    saved_patch::validate_saved_patch,
+    scan::decoded_dimensions,
+    settings::{CurveSet, PatchMask, RetouchOperation, Settings},
+    tiff_xmp::{merge_bigtable_blocks, read_bigtable_blocks, read_packet, write_packet},
 };
 
 pub const NAMESPACE: &str = "https://github.com/andorthehood/curvelab/ns/1.0/";
@@ -221,11 +225,18 @@ pub fn read_settings(path: &Path) -> Result<Settings> {
 }
 
 fn settings_from_rdf(rdf: Node<'_, '_>) -> Result<Settings> {
-    let property = find_property(rdf)?.context("DNG does not contain CurveLab settings")?;
-    let value = property
-        .value
-        .context("CurveLab XMP Settings property must contain JSON text")?;
-    Settings::from_json(&value).context("Invalid embedded CurveLab settings")
+    optional_settings_from_rdf(rdf)?.context("DNG does not contain CurveLab settings")
+}
+
+fn optional_settings_from_rdf(rdf: Node<'_, '_>) -> Result<Option<Settings>> {
+    find_property(rdf)?
+        .map(|property| {
+            let value = property
+                .value
+                .context("CurveLab XMP Settings property must contain JSON text")?;
+            Settings::from_json(&value).context("Invalid embedded CurveLab settings")
+        })
+        .transpose()
 }
 
 fn escape(text: &str, attribute: bool) -> String {
@@ -382,6 +393,132 @@ pub fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result
     Ok(())
 }
 
+/// Copy selected JSON object keys from one DNG to another, including saved
+/// patch data when retouches are selected. Arrays are copied as whole values.
+pub fn copy_settings(
+    source: &Path,
+    destination: &Path,
+    keys: &[String],
+    force: bool,
+) -> Result<bool> {
+    ensure!(!keys.is_empty(), "Select at least one settings key");
+    let source = source
+        .canonicalize()
+        .context("Could not resolve source DNG")?;
+    let destination = destination
+        .canonicalize()
+        .context("Could not resolve destination DNG")?;
+    let before = fs::metadata(&source)?;
+    let source_settings = read_settings(&source).context("Could not read source settings")?;
+    let source_json = serde_json::to_value(&source_settings)?;
+    let mut selected = Vec::new();
+    // Parent paths sort before their descendants, so the order of the
+    // arguments does not affect the result.
+    for key in keys.iter().collect::<BTreeSet<_>>() {
+        let mut value = &source_json;
+        for segment in key.split('.') {
+            value = value
+                .as_object()
+                .and_then(|object| object.get(segment))
+                .with_context(|| format!("Unknown source settings key '{key}'"))?;
+        }
+        selected.push((key, value));
+    }
+    let copy_retouches = keys.iter().any(|key| key == "retouches");
+    let blocks = if copy_retouches {
+        let mut digests = BTreeSet::new();
+        for operation in &source_settings.retouches {
+            if let RetouchOperation::Patch(patch) = operation {
+                digests.insert(patch.patch_digest.to_ascii_lowercase());
+                if let PatchMask::Embedded { digest } = &patch.mask {
+                    digests.insert(digest.to_ascii_lowercase());
+                }
+            }
+        }
+        let references: Vec<_> = digests.iter().map(String::as_str).collect();
+        let bytes = if references.is_empty() {
+            Vec::new()
+        } else {
+            read_bigtable_blocks(&source, &references)?
+        };
+        digests.into_iter().zip(bytes).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    ensure!(
+        same_snapshot(&before, &fs::metadata(&source)?)?,
+        "Source DNG changed during copy"
+    );
+    if source == destination {
+        return Ok(false);
+    }
+
+    rewrite_settings_packet(&destination, |snapshot, packet| {
+        let existing = match packet {
+            Some(packet) => {
+                let (_, xml) = Encoding::decode(packet)?;
+                let doc = parse_xml(&xml)?;
+                optional_settings_from_rdf(rdf_root(&doc)?)?
+            }
+            None => None,
+        };
+        let mut destination_json =
+            serde_json::to_value(existing.clone().unwrap_or_else(default_settings))?;
+        for (key, source_value) in selected {
+            let mut value = &mut destination_json;
+            for segment in key.split('.') {
+                value = value
+                    .as_object_mut()
+                    .and_then(|object| object.get_mut(segment))
+                    .with_context(|| format!("Key '{key}' does not exist in destination settings; copy its parent object to replace it"))?;
+            }
+            *value = source_value.clone();
+        }
+        let settings: Settings = serde_json::from_value(destination_json)
+            .context("Copied keys do not form valid CurveLab settings")?;
+        settings.validate()?;
+        let changed = existing.as_ref() != Some(&settings);
+        ensure!(
+            existing.is_none() || !changed || force,
+            "Selected destination settings differ; use --force to replace them"
+        );
+
+        let mut blocks_changed = false;
+        if !blocks.is_empty() {
+            blocks_changed = merge_bigtable_blocks(snapshot, &blocks)?;
+            let [width, height] = decoded_dimensions(snapshot)?;
+            for operation in &settings.retouches {
+                if let RetouchOperation::Patch(patch) = operation {
+                    ensure!(
+                        patch.target[2] <= width && patch.target[3] <= height,
+                        "Saved patch target extends beyond the destination image"
+                    );
+                    validate_saved_patch(snapshot, patch)?;
+                }
+            }
+        }
+        if !changed && !blocks_changed {
+            return Ok(None);
+        }
+        let updated = update_packet(packet, &settings.to_json()?, existing.is_some())?;
+        Ok(Some((updated, settings)))
+    })
+}
+
+fn default_settings() -> Settings {
+    let identity = vec![[0.0, 0.0], [1.0, 1.0]];
+    Settings::new(
+        0.0,
+        [0.0, 0.0, 1.0, 1.0],
+        ColorTransform::prophoto(),
+        CurveSet::Rgb {
+            red: identity.clone(),
+            green: identity.clone(),
+            blue: identity,
+        },
+    )
+}
+
 /// Edit existing settings using the Adobe metadata from the same locked DNG
 /// snapshot. Returning false from the callback leaves the original intact.
 pub(crate) fn update_settings_from_xmp(
@@ -514,6 +651,60 @@ mod tests {
                 blue: anchors,
             },
         )
+    }
+
+    #[test]
+    fn copying_retouches_carries_referenced_blocks_and_keeps_raw_pixels() {
+        use crate::saved_patch::fixture as patch_fixture;
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination.dng");
+        fixture(&destination, None);
+        let original_pixels = load_dng(&destination).unwrap();
+        let (source, mut patch) = patch_fixture();
+        patch.target = [1, 0, 2, 1];
+        let PatchMask::Embedded { digest } = &patch.mask else {
+            panic!("expected an embedded mask");
+        };
+        let references = [patch.patch_digest.as_str(), digest.as_str()];
+        let blocks = read_bigtable_blocks(source.path(), &references).unwrap();
+        let mut source_settings = settings(1.0);
+        source_settings
+            .retouches
+            .push(RetouchOperation::Patch(patch.clone()));
+        write_settings(source.path(), &source_settings, false).unwrap();
+        let source_bytes = fs::read(source.path()).unwrap();
+
+        // Copying color alone does not pull in any patch data.
+        assert!(copy_settings(source.path(), &destination, &["color".into()], false).unwrap());
+        assert!(read_bigtable_blocks(&destination, &references).is_err());
+        let mut expected = read_settings(&destination).unwrap();
+        assert!(expected.retouches.is_empty());
+
+        assert!(copy_settings(source.path(), &destination, &["retouches".into()], true).unwrap());
+        expected.retouches = source_settings.retouches.clone();
+        assert_eq!(read_settings(&destination).unwrap(), expected);
+        assert_eq!(
+            read_bigtable_blocks(&destination, &references).unwrap(),
+            blocks
+        );
+        validate_saved_patch(&destination, &patch).unwrap();
+        assert_eq!(load_dng(&destination).unwrap(), original_pixels);
+        assert_eq!(fs::read(source.path()).unwrap(), source_bytes);
+
+        let unchanged = fs::read(&destination).unwrap();
+        assert!(!copy_settings(source.path(), &destination, &["retouches".into()], false).unwrap());
+        assert_eq!(fs::read(&destination).unwrap(), unchanged);
+        assert!(
+            !copy_settings(source.path(), source.path(), &["retouches".into()], false).unwrap()
+        );
+
+        // A patch whose target is outside the destination must fail atomically.
+        patch.target = [2, 0, 3, 1];
+        source_settings.retouches = vec![RetouchOperation::Patch(patch)];
+        write_settings(source.path(), &source_settings, true).unwrap();
+        assert!(copy_settings(source.path(), &destination, &["retouches".into()], true).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), unchanged);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! rather than rebuilding the image container.
 
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     io::{Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -20,6 +21,34 @@ const BYTE: u16 = 1;
 const UNDEFINED: u16 = 7;
 const LONG: u16 = 4;
 const MAX_TIFF_SIZE: u64 = u32::MAX as u64;
+
+type Digest = [u8; 16];
+
+#[derive(Clone, Copy)]
+struct BigTableRecord {
+    digest: Digest,
+    offset: u32,
+    size: u32,
+}
+
+fn is_big_table_tag(tag: u16) -> bool {
+    matches!(
+        tag,
+        BIG_TABLE_DIGESTS | BIG_TABLE_OFFSETS | BIG_TABLE_BYTE_COUNTS
+    )
+}
+
+fn parse_digest(reference: &str) -> Result<Digest> {
+    ensure!(
+        reference.len() == 32 && reference.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid BigTable digest {reference}"
+    );
+    let mut digest = [0; 16];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&reference[2 * index..2 * index + 2], 16)?;
+    }
+    Ok(digest)
+}
 
 #[derive(Clone, Copy)]
 enum ByteOrder {
@@ -222,6 +251,43 @@ impl Directory {
             self.read_block(file, u64::from(offset), size)
         }
     }
+
+    fn read_big_table_records(&self, file: &mut File) -> Result<Option<Vec<BigTableRecord>>> {
+        let tag_count = self
+            .entries
+            .iter()
+            .filter(|entry| is_big_table_tag(self.order.u16([entry[0], entry[1]])))
+            .count();
+        if tag_count == 0 {
+            return Ok(None);
+        }
+        ensure!(tag_count == 3, "Incomplete TIFF BigTable index");
+        let digests = self.read_big_table_tag(file, BIG_TABLE_DIGESTS, BYTE)?;
+        let offsets = self.read_big_table_tag(file, BIG_TABLE_OFFSETS, LONG)?;
+        let sizes = self.read_big_table_tag(file, BIG_TABLE_BYTE_COUNTS, LONG)?;
+        ensure!(
+            digests.len().is_multiple_of(16)
+                && offsets.len() == digests.len() / 4
+                && sizes.len() == offsets.len(),
+            "Mismatched TIFF BigTable digest, offset and byte-count tables"
+        );
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(digests.len() / 16)
+            .context("Could not allocate TIFF BigTable index")?;
+        for ((digest, offset), size) in digests
+            .chunks_exact(16)
+            .zip(offsets.chunks_exact(4))
+            .zip(sizes.chunks_exact(4))
+        {
+            records.push(BigTableRecord {
+                digest: digest.try_into()?,
+                offset: self.order.u32(offset.try_into()?),
+                size: self.order.u32(size.try_into()?),
+            });
+        }
+        Ok(Some(records))
+    }
 }
 
 /// Validate a BigTable image's isolated TIFF directory before invoking the
@@ -257,46 +323,27 @@ pub(crate) fn validate_image_table_tiff(data: &[u8]) -> Result<()> {
 pub(crate) fn read_bigtable_blocks(path: &Path, references: &[&str]) -> Result<Vec<Vec<u8>>> {
     let mut file = File::open(path)?;
     let directory = read_directory(&mut file)?;
-    let digests = directory.read_big_table_tag(&mut file, BIG_TABLE_DIGESTS, BYTE)?;
-    let offsets = directory.read_big_table_tag(&mut file, BIG_TABLE_OFFSETS, LONG)?;
-    let sizes = directory.read_big_table_tag(&mut file, BIG_TABLE_BYTE_COUNTS, LONG)?;
-    ensure!(
-        digests.len().is_multiple_of(16)
-            && offsets.len() == digests.len() / 4
-            && sizes.len() == offsets.len(),
-        "Mismatched TIFF BigTable digest, offset and byte-count tables"
-    );
+    let records = directory
+        .read_big_table_records(&mut file)?
+        .context("Missing TIFF BigTable index")?;
 
     references
         .iter()
         .map(|reference| {
-            ensure!(
-                reference.len() == 32 && reference.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "Invalid BigTable digest {reference}"
-            );
-            let mut digest = [0; 16];
-            for (index, byte) in digest.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&reference[2 * index..2 * index + 2], 16)?;
-            }
-            let mut matches = digests
-                .chunks_exact(16)
-                .enumerate()
-                .filter(|(_, entry)| *entry == digest);
-            let (index, _) = matches.next().with_context(|| {
+            let digest = parse_digest(reference)?;
+            let mut matches = records.iter().filter(|record| record.digest == digest);
+            let record = matches.next().with_context(|| {
                 format!("Embedded DNG BigTable digest {reference} was not found")
             })?;
             ensure!(
                 matches.next().is_none(),
                 "Duplicate embedded DNG BigTable digest {reference}"
             );
-            let offset = directory
-                .order
-                .u32(offsets[4 * index..4 * index + 4].try_into()?);
-            let size = directory
-                .order
-                .u32(sizes[4 * index..4 * index + 4].try_into()?);
-            ensure!(size > 0, "Empty embedded DNG BigTable block {reference}");
-            directory.read_block(&mut file, u64::from(offset), u64::from(size))
+            ensure!(
+                record.size > 0,
+                "Empty embedded DNG BigTable block {reference}"
+            );
+            directory.read_block(&mut file, u64::from(record.offset), u64::from(record.size))
         })
         .collect()
 }
@@ -309,6 +356,169 @@ fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(bytes)?;
     Ok(())
+}
+
+/// Plan a word-aligned append without changing the file. The caller commits
+/// only after every block, index array and the replacement root IFD fit.
+fn plan_append(cursor: &mut u64, size: u64) -> Result<u32> {
+    let offset = aligned_end(*cursor);
+    let end = offset + size;
+    ensure!(
+        end <= MAX_TIFF_SIZE,
+        "Updated BigTable exceeds classic TIFF's size limit"
+    );
+    *cursor = end;
+    Ok(u32::try_from(offset)?)
+}
+
+fn block_matches(file: &mut File, record: BigTableRecord, bytes: &[u8]) -> Result<bool> {
+    if u64::from(record.size) != bytes.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(u64::from(record.offset)))?;
+    let mut buffer = [0; 16 * 1024];
+    for chunk in bytes.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Transfer referenced BigTable payloads into a private destination DNG copy.
+/// Existing blocks keep their original offsets. A replacement index and root
+/// directory are appended, leaving all other document bytes in place.
+pub(crate) fn merge_bigtable_blocks(path: &Path, blocks: &[(String, Vec<u8>)]) -> Result<bool> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let directory = read_directory(&mut file)?;
+    let mut records = directory
+        .read_big_table_records(&mut file)?
+        .unwrap_or_default();
+    let mut existing = HashMap::new();
+    existing
+        .try_reserve(records.len())
+        .context("Could not allocate TIFF BigTable digest lookup")?;
+    for &record in &records {
+        ensure!(record.size > 0, "Empty embedded DNG BigTable block");
+        directory.validate_block(u64::from(record.offset), u64::from(record.size))?;
+        ensure!(
+            existing.insert(record.digest, record).is_none(),
+            "Duplicate embedded DNG BigTable digest"
+        );
+    }
+
+    // Validate all incoming blocks, including repeated references. Digest
+    // collisions must agree byte-for-byte, independent of hex letter case.
+    let mut incoming = HashMap::<Digest, &[u8]>::new();
+    let mut appended = Vec::new();
+    let mut cursor = directory.file_size;
+    for (reference, bytes) in blocks {
+        let digest = parse_digest(reference)?;
+        let size = u32::try_from(bytes.len())
+            .context("BigTable block exceeds classic TIFF's size limit")?;
+        ensure!(size > 0, "Empty incoming BigTable block {reference}");
+        if let Some(previous) = incoming.insert(digest, bytes.as_slice()) {
+            ensure!(
+                previous == bytes.as_slice(),
+                "Conflicting incoming BigTable block for digest {reference}"
+            );
+            continue;
+        }
+        if let Some(&record) = existing.get(&digest) {
+            ensure!(
+                block_matches(&mut file, record, bytes)?,
+                "Conflicting embedded DNG BigTable block for digest {reference}"
+            );
+            continue;
+        }
+        let offset = plan_append(&mut cursor, u64::from(size))?;
+        appended.push((offset, bytes.as_slice()));
+        records.push(BigTableRecord {
+            digest,
+            offset,
+            size,
+        });
+    }
+    if appended.is_empty() {
+        return Ok(false);
+    }
+
+    let count = u32::try_from(records.len()).context("Too many BigTable blocks")?;
+    let digest_count = count
+        .checked_mul(16)
+        .context("BigTable digest index is too large")?;
+    let long_size = count
+        .checked_mul(4)
+        .context("BigTable offset index is too large")?;
+    let mut digests = Vec::new();
+    let mut offsets = Vec::new();
+    let mut sizes = Vec::new();
+    digests
+        .try_reserve_exact(usize::try_from(digest_count)?)
+        .context("Could not allocate BigTable digests")?;
+    offsets
+        .try_reserve_exact(usize::try_from(long_size)?)
+        .context("Could not allocate BigTable offsets")?;
+    sizes
+        .try_reserve_exact(usize::try_from(long_size)?)
+        .context("Could not allocate BigTable byte counts")?;
+    let order = directory.order;
+    for record in &records {
+        digests.extend_from_slice(&record.digest);
+        offsets.extend_from_slice(&order.encode_u32(record.offset));
+        sizes.extend_from_slice(&order.encode_u32(record.size));
+    }
+
+    let mut entries: Vec<_> = directory
+        .entries
+        .iter()
+        .copied()
+        .filter(|entry| !is_big_table_tag(order.u16([entry[0], entry[1]])))
+        .collect();
+    let mut index_payloads = Vec::new();
+    for (tag, kind, count, bytes) in [
+        (BIG_TABLE_DIGESTS, BYTE, digest_count, digests),
+        (BIG_TABLE_OFFSETS, LONG, count, offsets),
+        (BIG_TABLE_BYTE_COUNTS, LONG, count, sizes),
+    ] {
+        let mut entry = [0; 12];
+        entry[..2].copy_from_slice(&order.encode_u16(tag));
+        entry[2..4].copy_from_slice(&order.encode_u16(kind));
+        entry[4..8].copy_from_slice(&order.encode_u32(count));
+        if bytes.len() <= 4 {
+            entry[8..8 + bytes.len()].copy_from_slice(&bytes);
+        } else {
+            let offset = plan_append(&mut cursor, bytes.len() as u64)?;
+            entry[8..12].copy_from_slice(&order.encode_u32(offset));
+            index_payloads.push((offset, bytes));
+        }
+        entries.push(entry);
+    }
+    entries.sort_unstable_by_key(|entry| order.u16([entry[0], entry[1]]));
+    let new_count =
+        u16::try_from(entries.len()).context("TIFF root directory has too many tags")?;
+    let root_size = 2 + u64::from(new_count) * 12 + 4;
+    let new_root = plan_append(&mut cursor, root_size)?;
+    let mut root = Vec::with_capacity(root_size as usize);
+    root.extend_from_slice(&order.encode_u16(new_count));
+    for entry in entries {
+        root.extend_from_slice(&entry);
+    }
+    root.extend_from_slice(&directory.next);
+
+    // All structural validation and offset arithmetic succeeded. Write to
+    // the private copy and publish the new root pointer only after its data.
+    for (offset, bytes) in appended {
+        write_at(&mut file, u64::from(offset), bytes)?;
+    }
+    for (offset, bytes) in index_payloads {
+        write_at(&mut file, u64::from(offset), &bytes)?;
+    }
+    write_at(&mut file, u64::from(new_root), &root)?;
+    write_at(&mut file, 4, &order.encode_u32(new_root))?;
+    file.flush()?;
+    Ok(true)
 }
 
 fn write_slot(
@@ -409,6 +619,9 @@ mod tests {
     const RAW: &[u8] = b"unchanged scanner sample bytes and preview data";
     const ROOT: u64 = 128;
     const NEXT: u32 = 96;
+    const DIGEST_A: &str = "0123456789abcdef0123456789abcdef";
+    const DIGEST_B: &str = "fedcba9876543210fedcba9876543210";
+    const DIGEST_C: &str = "122334455667788990aabbccddeeff00";
 
     fn fixture(path: &Path, order: ByteOrder, packet: Option<&[u8]>) -> Vec<u8> {
         let mut bytes = vec![0; ROOT as usize];
@@ -445,6 +658,168 @@ mod tests {
         bytes.extend_from_slice(&order.encode_u32(NEXT));
         std::fs::write(path, &bytes).unwrap();
         bytes
+    }
+
+    fn bigtable_records(path: &Path) -> Vec<BigTableRecord> {
+        let mut file = File::open(path).unwrap();
+        let directory = read_directory(&mut file).unwrap();
+        directory
+            .read_big_table_records(&mut file)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn other_entries(directory: &Directory) -> Vec<[u8; 12]> {
+        directory
+            .entries
+            .iter()
+            .copied()
+            .filter(|entry| !is_big_table_tag(directory.order.u16([entry[0], entry[1]])))
+            .collect()
+    }
+
+    fn block(reference: &str, data: &[u8]) -> (String, Vec<u8>) {
+        (reference.to_owned(), data.to_vec())
+    }
+
+    #[test]
+    fn creates_and_merges_bigtable_preserving_original_document() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scan.dng");
+            let original = fixture(&path, order, Some(b"existing XMP data"));
+            let before = read_directory(&mut File::open(&path).unwrap()).unwrap();
+            assert!(!merge_bigtable_blocks(&path, &[]).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+
+            let a = block(DIGEST_A, b"first patch payload");
+            assert!(merge_bigtable_blocks(&path, std::slice::from_ref(&a)).unwrap());
+            assert_eq!(
+                read_bigtable_blocks(&path, &[DIGEST_A]).unwrap(),
+                vec![a.1.clone()]
+            );
+            let single = std::fs::read(&path).unwrap();
+            assert_eq!(&single[..4], &original[..4]);
+            assert_eq!(&single[8..original.len()], &original[8..]);
+            let after_single = read_directory(&mut File::open(&path).unwrap()).unwrap();
+            assert_eq!(other_entries(&after_single), before.entries);
+            assert_eq!(after_single.next, before.next);
+            assert_eq!(read_packet(&path).unwrap().unwrap(), b"existing XMP data");
+            let first_record = bigtable_records(&path)[0];
+            assert_eq!(first_record.offset % 2, 0);
+            // One LONG offset and byte count fit directly in the TIFF entry.
+            for (tag, value) in [
+                (BIG_TABLE_OFFSETS, first_record.offset),
+                (BIG_TABLE_BYTE_COUNTS, first_record.size),
+            ] {
+                let entry = after_single
+                    .entries
+                    .iter()
+                    .find(|entry| order.u16([entry[0], entry[1]]) == tag)
+                    .unwrap();
+                assert_eq!(&entry[4..8], &order.encode_u32(1));
+                assert_eq!(&entry[8..12], &order.encode_u32(value));
+            }
+            let a_upper = block(&DIGEST_A.to_ascii_uppercase(), &a.1);
+            assert!(!merge_bigtable_blocks(&path, &[a.clone(), a_upper.clone()]).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), single);
+
+            let b = block(DIGEST_B, b"second payload");
+            let c = block(DIGEST_C, b"third");
+            assert!(
+                merge_bigtable_blocks(&path, &[a_upper, b.clone(), c.clone(), b.clone()]).unwrap()
+            );
+            let merged = std::fs::read(&path).unwrap();
+            assert_eq!(&merged[8..single.len()], &single[8..]);
+            let after_merge = read_directory(&mut File::open(&path).unwrap()).unwrap();
+            assert_eq!(other_entries(&after_merge), before.entries);
+            assert_eq!(after_merge.next, order.encode_u32(NEXT));
+            assert_eq!(read_packet(&path).unwrap().unwrap(), b"existing XMP data");
+            let records = bigtable_records(&path);
+            assert_eq!(records.len(), 3);
+            assert_eq!(records[0].digest, first_record.digest);
+            assert_eq!(records[0].offset, first_record.offset);
+            assert_eq!(records[0].size, first_record.size);
+            assert_eq!(
+                read_bigtable_blocks(&path, &[DIGEST_C, DIGEST_A, DIGEST_B]).unwrap(),
+                vec![c.1.clone(), a.1.clone(), b.1.clone()]
+            );
+            assert!(!merge_bigtable_blocks(&path, &[a, b, c]).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), merged);
+        }
+    }
+
+    #[test]
+    fn rejects_bigtable_conflicts_and_invalid_incoming_blocks_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.dng");
+        fixture(&path, ByteOrder::Little, None);
+        let a = block(DIGEST_A, b"existing payload");
+        assert!(merge_bigtable_blocks(&path, &[a]).unwrap());
+        let original = std::fs::read(&path).unwrap();
+        for invalid in [
+            vec![
+                block(DIGEST_B, b"a missing block"),
+                block(DIGEST_A, b"different bytes!!"),
+            ],
+            vec![
+                block(DIGEST_B, b"one"),
+                block(&DIGEST_B.to_ascii_uppercase(), b"two"),
+            ],
+            vec![block(DIGEST_B, b"valid"), block("invalid digest", b"bad")],
+            vec![block(DIGEST_B, b"valid"), block(DIGEST_C, b"")],
+        ] {
+            assert!(merge_bigtable_blocks(&path, &invalid).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_existing_bigtable_index_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.dng");
+        let order = ByteOrder::Little;
+        fixture(&path, order, None);
+        assert!(merge_bigtable_blocks(&path, &[block(DIGEST_A, b"first")]).unwrap());
+        let original = std::fs::read(&path).unwrap();
+        let directory = read_directory(&mut File::open(&path).unwrap()).unwrap();
+        let entry_offset = |directory: &Directory, tag| {
+            directory.offset as usize
+                + 2
+                + 12 * directory
+                    .entries
+                    .iter()
+                    .position(|entry| order.u16([entry[0], entry[1]]) == tag)
+                    .unwrap()
+        };
+        let digests = entry_offset(&directory, BIG_TABLE_DIGESTS);
+        let offsets = entry_offset(&directory, BIG_TABLE_OFFSETS);
+        let sizes = entry_offset(&directory, BIG_TABLE_BYTE_COUNTS);
+        let changes = [
+            (sizes, order.encode_u16(BIG_TABLE_BYTE_COUNTS + 1).to_vec()), // partial index
+            (digests + 4, order.encode_u32(15).to_vec()), // mismatched digest length
+            (offsets + 2, order.encode_u16(BYTE).to_vec()), // invalid type
+            (offsets + 8, order.encode_u32(1).to_vec()),  // invalid block offset
+            (sizes + 8, order.encode_u32(0).to_vec()),    // empty block
+        ];
+        for (start, bytes) in changes {
+            let mut invalid = original.clone();
+            invalid[start..start + bytes.len()].copy_from_slice(&bytes);
+            std::fs::write(&path, &invalid).unwrap();
+            assert!(merge_bigtable_blocks(&path, &[block(DIGEST_B, b"new")]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
+
+        std::fs::write(&path, &original).unwrap();
+        assert!(merge_bigtable_blocks(&path, &[block(DIGEST_B, b"second")]).unwrap());
+        let mut duplicate = std::fs::read(&path).unwrap();
+        let directory = read_directory(&mut File::open(&path).unwrap()).unwrap();
+        let digests = entry_offset(&directory, BIG_TABLE_DIGESTS);
+        let start = order.u32(duplicate[digests + 8..digests + 12].try_into().unwrap()) as usize;
+        duplicate[start + 16..start + 32].copy_from_slice(&parse_digest(DIGEST_A).unwrap());
+        std::fs::write(&path, &duplicate).unwrap();
+        assert!(merge_bigtable_blocks(&path, &[block(DIGEST_C, b"third")]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
     }
 
     #[test]

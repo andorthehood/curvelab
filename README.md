@@ -60,11 +60,35 @@ curvelab fit scan.dng reference.jpg --method optimize
 curvelab migrate-lightroom-retouching scan.dng
 curvelab render scan.dng -o photo.jpg
 curvelab inspect scan.dng
+curvelab copy-settings scan.dng next-scan.dng
 ```
 
 The fit command updates `scan.dng` with the fitted settings and creates `scan.matched.jpg`. The render command reads the embedded settings directly from the DNG. Change the JPEG path with `--output`. Replacing existing embedded settings or output JPEGs requires `--force`.
 
 `inspect` prints the embedded JSON on standard output. To apply manually edited settings, use `curvelab set scan.dng --force` and provide valid version 1 JSON on standard input. This updates the DNG metadata; render again to create an updated JPEG.
+
+### Copy settings between DNGs
+
+Use `copy-settings` to reuse an existing color grade on another scan. It copies selected embedded settings from the source DNG to the destination DNG. The source must contain current CurveLab settings. The default selection is the complete `color` object, including the named working color space, input adjustment matrix and curves. Rendering the destination is a separate command.
+
+```sh
+curvelab copy-settings graded.dng next-scan.dng
+curvelab render next-scan.dng -o next-photo.jpg
+```
+
+Add `--keys` to select other top-level settings or narrower dot-separated object paths. The flag accepts comma-separated keys and can be repeated. Anchor arrays, matrices and lists of local edits are copied in their entirety. A nested path must exist in both settings objects. Copy `color.curves` as a whole to change the curve mode between RGB and monochrome.
+
+```sh
+curvelab copy-settings graded.dng next-scan.dng --keys color,crop,rotation --force
+curvelab copy-settings graded.dng next-scan.dng --keys color.curves --keys color.color_transform.input_adjustment_matrix --force
+curvelab copy-settings graded.dng next-scan.dng --keys retouches,gradients --force
+```
+
+If the destination has embedded settings, unselected values are preserved and replacing different selected values requires `--force`. An identical copy leaves the destination intact. A DNG without embedded settings starts with identity RGB curves, standard ProPhoto RGB, an identity input adjustment matrix, zero rotation, the full image crop and empty retouch and gradient lists, with selected values copied over those defaults.
+
+Copied monochrome curves require a neutral destination image when rendering. Use RGB curves for color scans.
+
+Selecting `retouches` also transfers any referenced saved-patch image and alpha-mask blocks from the source DNG's BigTable. Saved patches retain their uncropped pixel coordinates, and each patch target rectangle must fit within the destination's uncropped decoded image. Out-of-bounds targets, missing patch blocks or conflicting destination digests cause the copy to fail. The command validates copied settings and referenced patches before atomically updating the destination metadata. Both DNGs retain their original image samples.
 
 ### Lightroom retouching migration
 
@@ -104,7 +128,7 @@ Select the curve working space with `--working-color-space prophoto-rgb` (the de
 
 Matrix fitting is available with `--method optimize`. Use `--matrix-fit perceptual` (the default for `optimize`) to fit the matrix and curves against perceptual OKLab error, `--matrix-fit rgb` to use RGB channel error, or `--matrix-fit off` to fit curves with the identity input matrix. The `paired` method uses the identity matrix. Neutral monochrome scans and references use a single gray curve with the identity matrix and skip joint RGB optimization.
 
-Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color_transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
+Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color.color_transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
 
 The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding pixel pairs, selected reproducibly from the aligned images. `--downsample` sets the optimizer sampling factor, with a default of 2 that halves each dimension of the smaller aligned image. The factor can be fractional and must be at least 1. Use `--downsample 1` to sample at native resolution. In that case, when the images have different resolutions, optimization samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image.
 
@@ -128,35 +152,37 @@ The fitter aligns the images automatically, checking both contrast polarities an
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the original image samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires the interpolation method, display color space, geometry, working-space transform, a `curves` object with an explicit mode, and `retouches` and `gradients` arrays. The `color_transform` object requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image.
+Version 1 requires a `color` object, geometry, and `retouches` and `gradients` arrays. The `color` object contains the interpolation method, display color space, working-space transform and a `curves` object with an explicit mode. Its `color_transform` requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image. The current schema strictly requires this grouped layout and rejects unknown or missing fields.
 
 ```json
 {
   "version": 1,
-  "curve_interpolation": "pchip_bezier",
-  "display_color_space": "srgb",
   "rotation": 0.35,
   "crop": [0.04, 0.12, 0.90, 0.94],
-  "color_transform": {
-    "working_color_space": "prophoto_rgb",
-    "input_adjustment_matrix": [
-      [1, 0, 0],
-      [0, 1, 0],
-      [0, 0, 1]
-    ]
-  },
-  "curves": {
-    "mode": "rgb",
-    "red": [[0, 1], [0.2, 0.45], [1, 0]],
-    "green": [[0, 1], [0.2, 0.6], [1, 0]],
-    "blue": [[0, 1], [0.2, 0.7], [1, 0]]
+  "color": {
+    "curve_interpolation": "pchip_bezier",
+    "display_color_space": "srgb",
+    "color_transform": {
+      "working_color_space": "prophoto_rgb",
+      "input_adjustment_matrix": [
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1]
+      ]
+    },
+    "curves": {
+      "mode": "rgb",
+      "red": [[0, 1], [0.2, 0.45], [1, 0]],
+      "green": [[0, 1], [0.2, 0.6], [1, 0]],
+      "blue": [[0, 1], [0.2, 0.7], [1, 0]]
+    }
   },
   "retouches": [],
   "gradients": []
 }
 ```
 
-For monochrome settings, the `curves` object has this form:
+For monochrome settings, the `color.curves` object has this form:
 
 ```json
 {
