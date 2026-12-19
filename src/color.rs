@@ -1,26 +1,52 @@
-//! Explicitly stored working-space transform from normalized scanner RGB.
+//! Named working-space transforms from normalized linear scanner RGB.
 
 use anyhow::{Result, ensure};
+use clap::ValueEnum;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 type Matrix = [[f64; 3]; 3];
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ColorTransform {
-    pub matrix: Matrix,
-    pub gamma: f64,
-    pub linear_threshold: f64,
-    pub linear_scale: f64,
+const IDENTITY_MATRIX: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+pub enum WorkingColorSpace {
+    #[serde(rename = "prophoto_rgb")]
+    #[value(name = "prophoto-rgb")]
+    ProPhotoRgb,
+    #[serde(rename = "adobe_rgb")]
+    #[value(name = "adobe-rgb")]
+    AdobeRgb,
+    #[serde(rename = "display_p3")]
+    #[value(name = "display-p3")]
+    DisplayP3,
+    #[serde(rename = "rec2020")]
+    #[value(name = "rec2020")]
+    Rec2020,
+    #[serde(rename = "linear_srgb")]
+    #[value(name = "linear-srgb")]
+    LinearSrgb,
 }
 
-impl ColorTransform {
-    pub fn prophoto() -> Self {
-        // Standard linear sRGB -> XYZ D65 -> Bradford D50 -> linear ProPhoto.
-        // https://www.w3.org/TR/css-color-4/#color-conversion-code
-        Self {
-            matrix: [
+impl WorkingColorSpace {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ProPhotoRgb => "ProPhoto RGB",
+            Self::AdobeRgb => "Adobe RGB (1998)",
+            Self::DisplayP3 => "Display P3",
+            Self::Rec2020 => "Rec. 2020",
+            Self::LinearSrgb => "Linear sRGB",
+        }
+    }
+
+    /// Standard linear sRGB to linear working RGB, including white-point
+    /// adaptation for ProPhoto. The matrices are composed from the reference
+    /// XYZ conversion matrices in CSS Color 4.
+    /// https://www.w3.org/TR/css-color-4/#color-conversion-code
+    pub fn base_matrix(self) -> Matrix {
+        match self {
+            // Linear sRGB → XYZ D65 → Bradford D50 → linear ProPhoto.
+            Self::ProPhotoRgb => [
                 [0.5292769776226118, 0.330154501978493, 0.1405685203988956],
                 [
                     0.09836585954044923,
@@ -33,53 +59,127 @@ impl ColorTransform {
                     0.8654652448224923,
                 ],
             ],
-            gamma: 1.8,
-            linear_threshold: 1.0 / 512.0,
-            linear_scale: 16.0,
+            // The remaining named spaces share sRGB's D65 white point.
+            Self::AdobeRgb => [
+                [0.7151256068556247, 0.2848743931443754, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.04116194845011847, 0.9588380515498816],
+            ],
+            Self::DisplayP3 => [
+                [0.8224619687143623, 0.17753803128563775, 0.0],
+                [0.03319419885096162, 0.9668058011490384, 0.0],
+                [
+                    0.017082630721120033,
+                    0.07239744066396347,
+                    0.9105199286149165,
+                ],
+            ],
+            Self::Rec2020 => [
+                [0.627403895934699, 0.3292830383778837, 0.043313065687417225],
+                [
+                    0.06909728935823208,
+                    0.9195403950754587,
+                    0.011362315566309178,
+                ],
+                [0.01639143887515028, 0.08801330787722575, 0.895595253247624],
+            ],
+            Self::LinearSrgb => IDENTITY_MATRIX,
         }
     }
 
-    pub(crate) fn validate_neutral_axis(&self) -> Result<()> {
+    // Rec. ITU-R BT.2020-2 Table 4, using the continuous OETF coefficients
+    // from the footnote rather than the rounded 10- and 12-bit values.
+    // https://www.itu.int/rec/R-REC-BT.2020-2-201510-I
+    const REC2020_ALPHA: f64 = 1.09929682680944;
+    const REC2020_BETA: f64 = 0.018053968510807;
+
+    fn encode(self, value: f64) -> f64 {
+        match self {
+            Self::ProPhotoRgb if value <= 1.0 / 512.0 => value * 16.0,
+            Self::ProPhotoRgb => value.powf(1.0 / 1.8),
+            Self::AdobeRgb => value.powf(256.0 / 563.0),
+            Self::DisplayP3 => srgb_encode(value),
+            Self::Rec2020 if value < Self::REC2020_BETA => value * 4.5,
+            Self::Rec2020 => Self::REC2020_ALPHA * value.powf(0.45) - (Self::REC2020_ALPHA - 1.0),
+            Self::LinearSrgb => value,
+        }
+    }
+
+    fn decode(self, value: f64) -> f64 {
+        match self {
+            Self::ProPhotoRgb if value <= 16.0 / 512.0 => value / 16.0,
+            Self::ProPhotoRgb => value.powf(1.8),
+            Self::AdobeRgb => value.powf(563.0 / 256.0),
+            Self::DisplayP3 => srgb_decode(value),
+            Self::Rec2020 if value < 4.5 * Self::REC2020_BETA => value / 4.5,
+            Self::Rec2020 => {
+                ((value + Self::REC2020_ALPHA - 1.0) / Self::REC2020_ALPHA).powf(1.0 / 0.45)
+            }
+            Self::LinearSrgb => value,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColorTransform {
+    pub working_color_space: WorkingColorSpace,
+    /// Relative adjustment in the linear working space, before encoding.
+    pub adjustment_matrix: Matrix,
+}
+
+impl ColorTransform {
+    pub fn new(working_color_space: WorkingColorSpace) -> Self {
+        Self {
+            working_color_space,
+            adjustment_matrix: IDENTITY_MATRIX,
+        }
+    }
+
+    pub fn prophoto() -> Self {
+        Self::new(WorkingColorSpace::ProPhotoRgb)
+    }
+
+    /// The standard conversion followed by the relative linear adjustment.
+    pub fn effective_matrix(&self) -> Matrix {
+        let standard = self.working_color_space.base_matrix();
+        self.adjustment_matrix.map(|row| {
+            std::array::from_fn(|col| {
+                row[0] * standard[0][col] + row[1] * standard[1][col] + row[2] * standard[2][col]
+            })
+        })
+    }
+
+    fn validate_neutral_axis(&self) -> Result<()> {
         ensure!(
-            self.matrix
+            self.adjustment_matrix
                 .iter()
                 .all(|row| (row.iter().sum::<f64>() - 1.0).abs() <= 1e-12),
-            "Monochrome curves require a working-space matrix that preserves neutral gray"
+            "Color adjustment matrix must preserve neutral gray"
         );
         Ok(())
     }
 
     pub fn prepare(&self) -> Result<PreparedTransform> {
         ensure!(
-            self.matrix.iter().flatten().all(|value| value.is_finite()),
+            self.adjustment_matrix
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite()),
+            "Color adjustment matrix must contain finite values"
+        );
+        self.validate_neutral_axis()?;
+        let matrix = self.effective_matrix();
+        ensure!(
+            matrix.iter().flatten().all(|value| value.is_finite()),
             "Working-space matrix must contain finite values"
         );
-        let inverse = invert_matrix(self.matrix)?;
-
-        ensure!(
-            self.gamma.is_finite()
-                && self.gamma > 0.0
-                && self.gamma.recip().is_finite()
-                && (0.0..=1.0).contains(&self.linear_threshold)
-                && self.linear_scale.is_finite()
-                && self.linear_scale > 0.0,
-            "Invalid working-space gamma or linear toe"
-        );
-        let linear = self.linear_scale * self.linear_threshold;
-        let nonlinear = self.linear_threshold.powf(self.gamma.recip());
-        ensure!(
-            linear.is_finite()
-                && (linear - nonlinear).abs() <= 1e-9 * linear.abs().max(nonlinear.abs()),
-            "Working-space gamma curve must be continuous at the linear threshold"
-        );
+        let inverse = invert_matrix(matrix)?;
 
         Ok(PreparedTransform {
-            matrix: self.matrix,
+            matrix,
             inverse,
-            gamma: self.gamma,
-            inverse_gamma: self.gamma.recip(),
-            linear_threshold: self.linear_threshold,
-            linear_scale: self.linear_scale,
+            working_color_space: self.working_color_space,
         })
     }
 }
@@ -191,14 +291,11 @@ fn invert_matrix(matrix: Matrix) -> Result<Matrix> {
 pub struct PreparedTransform {
     matrix: Matrix,
     inverse: Matrix,
-    gamma: f64,
-    inverse_gamma: f64,
-    linear_threshold: f64,
-    linear_scale: f64,
+    working_color_space: WorkingColorSpace,
 }
 
 impl PreparedTransform {
-    /// Convert normalized linear scanner RGB to gamma-encoded working coordinates.
+    /// Convert normalized linear scanner RGB to encoded working coordinates.
     pub fn to_working_rgb(&self, linear_rgb: [f64; 3]) -> [f64; 3] {
         multiply(&self.matrix, linear_rgb).map(|component| self.to_working_gray(component))
     }
@@ -211,12 +308,7 @@ impl PreparedTransform {
     /// Encode a neutral linear intensity in the working space. On the gray
     /// axis a neutral-preserving RGB matrix reduces to the identity.
     pub fn to_working_gray(&self, component: f64) -> f64 {
-        let value = component.clamp(0.0, 1.0);
-        if value <= self.linear_threshold {
-            value * self.linear_scale
-        } else {
-            value.powf(self.inverse_gamma)
-        }
+        self.working_color_space.encode(component.clamp(0.0, 1.0))
     }
 
     pub fn reference_gray_to_working(&self, reference: f64) -> f64 {
@@ -228,12 +320,7 @@ impl PreparedTransform {
     }
 
     pub(crate) fn decode_working(&self, component: f64) -> f64 {
-        let value = component.clamp(0.0, 1.0);
-        if value <= self.linear_threshold * self.linear_scale {
-            value / self.linear_scale
-        } else {
-            value.powf(self.gamma)
-        }
+        self.working_color_space.decode(component.clamp(0.0, 1.0))
     }
 
     pub(crate) fn linear_working_to_srgb(&self, linear: [f64; 3]) -> [f64; 3] {
@@ -245,7 +332,7 @@ impl PreparedTransform {
         self.linear_working_to_srgb(encoded.map(|component| self.decode_working(component)))
     }
 
-    /// Convert gamma-encoded working coordinates to display-encoded sRGB.
+    /// Convert encoded working coordinates to display-encoded sRGB.
     pub fn from_working_rgb(&self, encoded: [f64; 3]) -> [f64; 3] {
         self.from_working_linear_rgb(encoded).map(srgb_encode)
     }
@@ -255,18 +342,30 @@ impl PreparedTransform {
 mod tests {
     use super::*;
 
+    const WORKING_SPACES: [WorkingColorSpace; 5] = [
+        WorkingColorSpace::ProPhotoRgb,
+        WorkingColorSpace::AdobeRgb,
+        WorkingColorSpace::DisplayP3,
+        WorkingColorSpace::Rec2020,
+        WorkingColorSpace::LinearSrgb,
+    ];
+
     #[test]
     fn working_space_round_trips_display_rgb() {
-        let transform = ColorTransform::prophoto().prepare().unwrap();
-        for rgb in [
-            [0.0, 0.0, 0.0],
-            [1.0, 1.0, 1.0],
-            [0.02, 0.4, 0.63],
-            [0.9, 0.03, 0.1],
-        ] {
-            let restored = transform.from_working_rgb(transform.reference_to_working(rgb));
-            for channel in 0..3 {
-                assert!((rgb[channel] - restored[channel]).abs() < 1e-12);
+        for space in WORKING_SPACES {
+            let color = ColorTransform::new(space);
+            assert_eq!(color.effective_matrix(), space.base_matrix());
+            let transform = color.prepare().unwrap();
+            for rgb in [
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+                [0.02, 0.4, 0.63],
+                [0.9, 0.03, 0.1],
+            ] {
+                let restored = transform.from_working_rgb(transform.reference_to_working(rgb));
+                for channel in 0..3 {
+                    assert!((rgb[channel] - restored[channel]).abs() < 1e-12);
+                }
             }
         }
     }
@@ -294,12 +393,98 @@ mod tests {
     }
 
     #[test]
-    fn rejects_singular_and_discontinuous_transform() {
-        let mut transform = ColorTransform::prophoto();
-        transform.matrix[1] = transform.matrix[0];
-        assert!(transform.prepare().is_err());
-        let mut transform = ColorTransform::prophoto();
-        transform.linear_scale = 15.0;
-        assert!(transform.prepare().is_err());
+    fn matches_other_working_space_reference_values() {
+        // Expected values calculated by composing the reference color-space
+        // matrices in XYZ and encoding with each standard's transfer curve.
+        for (space, expected) in [
+            (
+                WorkingColorSpace::AdobeRgb,
+                [0.33759178113263977, 0.1726241253180953, 0.12031810285196073],
+            ),
+            (
+                WorkingColorSpace::DisplayP3,
+                [0.3532435950614832, 0.16912267845277948, 0.11070344143051244],
+            ),
+            (
+                WorkingColorSpace::Rec2020,
+                [0.2585852710964454, 0.11961090047474252, 0.05344024234350775],
+            ),
+            (WorkingColorSpace::LinearSrgb, [0.12, 0.021, 0.009]),
+        ] {
+            let transform = ColorTransform::new(space).prepare().unwrap();
+            let result = transform.to_working_rgb([0.12, 0.021, 0.009]);
+            for (actual, expected) in result.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12, "{space:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn working_transfer_curves_round_trip_gray_values() {
+        for space in WORKING_SPACES {
+            for linear in [
+                0.0,
+                0.001,
+                1.0 / 512.0,
+                0.0031308,
+                0.018053968510807,
+                0.3,
+                1.0,
+            ] {
+                let restored = space.decode(space.encode(linear));
+                assert!((restored - linear).abs() < 1e-8, "{space:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn adjustment_mixes_linear_working_channels_and_inverts_after_curves() {
+        let mut color = ColorTransform::prophoto();
+        color.adjustment_matrix = [[0.9, 0.1, 0.0], [0.0, 0.8, 0.2], [0.05, 0.0, 0.95]];
+        let transform = color.prepare().unwrap();
+        let rgb = [0.12, 0.021, 0.009];
+        let working = transform.to_working_rgb(rgb);
+        for (actual, expected) in working.into_iter().zip([
+            0.22382090718146244,
+            0.13382473823109614,
+            0.09790541994627382,
+        ]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        let restored = transform.from_working_linear_rgb(working);
+        for (actual, expected) in restored.into_iter().zip(rgb) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        for channel in transform.to_working_rgb([0.4; 3]) {
+            assert!((channel - transform.to_working_gray(0.4)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_adjustment_matrices() {
+        let mut color = ColorTransform::prophoto();
+        color.adjustment_matrix[1] = color.adjustment_matrix[0];
+        assert!(color.prepare().is_err());
+        let mut color = ColorTransform::prophoto();
+        color.adjustment_matrix[0][0] = 0.9;
+        assert!(color.prepare().is_err());
+        let mut color = ColorTransform::prophoto();
+        color.adjustment_matrix[0][1] = f64::NAN;
+        assert!(color.prepare().is_err());
+    }
+
+    #[test]
+    fn named_transform_schema_requires_an_adjustment_matrix() {
+        let json = serde_json::json!({"working_color_space": "display_p3", "adjustment_matrix": IDENTITY_MATRIX});
+        let color: ColorTransform = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(color, ColorTransform::new(WorkingColorSpace::DisplayP3));
+        assert_eq!(serde_json::to_value(color).unwrap(), json);
+        for invalid in [
+            serde_json::json!({"working_color_space": "display_p3"}),
+            serde_json::json!({"working_color_space": "unknown", "adjustment_matrix": IDENTITY_MATRIX}),
+            serde_json::json!({"matrix": IDENTITY_MATRIX, "gamma": 1.8, "linear_threshold": 1.0 / 512.0, "linear_scale": 16.0}),
+        ] {
+            assert!(serde_json::from_value::<ColorTransform>(invalid).is_err());
+        }
     }
 }

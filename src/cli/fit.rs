@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use curvelab::{
-    color::ColorTransform,
+    color::{ColorTransform, WorkingColorSpace},
     embedded::{has_settings, read_settings, write_settings},
     fitting::{
-        DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitMethod, fit_curves_with_tolerance,
+        DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitMethod, FitOptions, fit_curves,
     },
     geometry::apply_geometry,
     jpeg::load_reference,
@@ -39,6 +39,9 @@ pub(super) struct FitArgs {
     /// Fitting algorithm.
     #[arg(long, value_enum, default_value = "paired")]
     method: FitMethod,
+    /// Working color space for the fitted curves.
+    #[arg(long, value_enum, default_value = "prophoto-rgb")]
+    working_color_space: WorkingColorSpace,
     /// Optimizer sampling downsampling factor (1 uses native resolution, 2 halves both dimensions).
     #[arg(long, default_value_t = DEFAULT_DOWNSAMPLE)]
     downsample: f64,
@@ -98,17 +101,17 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         apply_geometry(&scan, rotation, crop)?
     };
     let method = args.method;
-    let curves = fit_curves_with_tolerance(
-        &scan,
-        &reference,
-        args.points,
-        args.trim,
-        args.max_control_points,
+    let fit_options = FitOptions {
+        points: args.points,
+        trim: args.trim,
+        max_control_points: args.max_control_points,
         method,
-        args.control_point_tolerance,
-        args.downsample,
-    )?;
-    let mut settings = Settings::new(rotation, crop, ColorTransform::prophoto(), curves);
+        tolerance: args.control_point_tolerance,
+        downsample: args.downsample,
+        color_transform: ColorTransform::new(args.working_color_space),
+    };
+    let curves = fit_curves(&scan, &reference, &fit_options)?;
+    let mut settings = Settings::new(rotation, crop, fit_options.color_transform, curves);
     if let Some(existing) = existing {
         settings.retouches = existing.retouches;
         settings.gradients = existing.gradients;
@@ -129,7 +132,10 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     if method == FitMethod::Optimize {
         println!("Optimizer downsampling factor: {}", args.downsample);
     }
-    println!("Working space: ProPhoto RGB");
+    println!(
+        "Working space: {}",
+        settings.color_transform.working_color_space.label()
+    );
     match &settings.curves {
         CurveSet::Rgb { red, green, blue } => println!(
             "Control points: red {}, green {}, blue {}",
@@ -189,6 +195,49 @@ mod tests {
             command.extend(invalid);
             assert!(Cli::try_parse_from(command).is_err());
         }
+    }
+
+    #[test]
+    fn working_color_space_defaults_to_prophoto_and_accepts_named_profiles() {
+        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let Command::Fit(args) = cli.command else {
+            panic!("Expected fit command");
+        };
+        assert_eq!(args.working_color_space, WorkingColorSpace::ProPhotoRgb);
+
+        for (name, space) in [
+            ("prophoto-rgb", WorkingColorSpace::ProPhotoRgb),
+            ("adobe-rgb", WorkingColorSpace::AdobeRgb),
+            ("display-p3", WorkingColorSpace::DisplayP3),
+            ("rec2020", WorkingColorSpace::Rec2020),
+            ("linear-srgb", WorkingColorSpace::LinearSrgb),
+        ] {
+            let cli = Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--working-color-space",
+                name,
+            ])
+            .unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command");
+            };
+            assert_eq!(args.working_color_space, space);
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "curvelab",
+                "fit",
+                "scan.dng",
+                "reference.jpg",
+                "--working-color-space",
+                "unknown",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
