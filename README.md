@@ -42,7 +42,7 @@ cp tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
 target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg
 target/release/curvelab migrate-lightroom-retouching "$demo_dir/color-negative.dng"
 target/release/curvelab migrate-lightroom-gradients "$demo_dir/color-negative.dng"
-target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --method paired --force --preserve-edits
+target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --force --preserve-edits
 target/release/curvelab render "$demo_dir/color-negative.dng" -o "$demo_dir/rendered.jpg"
 ```
 
@@ -56,7 +56,7 @@ target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/m
 ## CLI
 
 ```sh
-curvelab fit scan.dng reference.jpg --method optimize
+curvelab fit scan.dng reference.jpg
 curvelab migrate-lightroom-retouching scan.dng
 curvelab render scan.dng -o photo.jpg
 curvelab inspect scan.dng
@@ -109,10 +109,10 @@ Run `curvelab migrate-lightroom-gradients scan.dng` after fitting to import expo
 For photos whose reference JPEG includes local edits, refit the global curves using the imported edits. This keeps local exposure changes from influencing the fitted global tone curves.
 
 ```sh
-curvelab fit scan.dng reference.jpg --method optimize
+curvelab fit scan.dng reference.jpg
 curvelab migrate-lightroom-retouching scan.dng
 curvelab migrate-lightroom-gradients scan.dng
-curvelab fit scan.dng reference.jpg --method optimize --force --preserve-edits
+curvelab fit scan.dng reference.jpg --force --preserve-edits
 ```
 
 The refit uses the current CurveLab retouches and gradients on the uncropped linear image, then the automatically detected rotation and crop. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
@@ -121,12 +121,11 @@ The refit uses the current CurveLab retouches and gradients on the uncropped lin
 
 Automatic fitting works with both positives and negatives. It determines the direction of each curve from corresponding pixels in the DNG and reference image.
 
-- `paired` (default) estimates monotonic curves from corresponding pixels after alignment.
-- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. It then jointly optimizes the selected RGB curve anchors and the input adjustment matrix, with additional weight given to uncommon color groups across hue, lightness and chroma.
+Fitting initializes monotonic curves from corresponding pixels after alignment, then refines both coordinates of the anchors against perceptual OKLab color differences. It jointly optimizes the selected RGB curve anchors and input adjustment matrix, with additional weight given to uncommon color groups across hue, lightness and chroma.
 
 Select the curve working space with `--working-color-space prophoto-rgb` (the default), `adobe-rgb`, `display-p3`, `rec2020`, or `linear-srgb`. The reference colors and rendered JPEG use sRGB in every case.
 
-Matrix fitting is available with `--method optimize`. Use `--matrix-fit perceptual` (the default for `optimize`) to fit the matrix and curves against perceptual OKLab error, `--matrix-fit rgb` to use RGB channel error, or `--matrix-fit off` to fit curves with the identity input matrix. The `paired` method uses the identity matrix. Neutral monochrome scans and references use a single gray curve with the identity matrix and skip joint RGB optimization.
+Input matrix fitting minimizes perceptual OKLab error. Neutral monochrome scans and references use a single gray curve with the identity matrix and skip joint RGB matrix optimization.
 
 Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color.color_transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
 
@@ -134,7 +133,7 @@ The initial paired fit uses a reduced-resolution version of the images. Optimiza
 
 Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
 
-The default tolerance is 12 out of 255 RGB levels. It limits the largest absolute difference in any RGB channel at any pixel of an 800-pixel-wide sRGB preview, compared with the fitting baseline. Optimized fitting evaluates richer candidate curves and uses the best fit according to its existing reference loss. Reductions below six anchors also have to satisfy the tolerance relative to the six-point fit used during calibration.
+The default tolerance is 12 out of 255 RGB levels. It limits the largest absolute difference in any RGB channel at any pixel of an 800-pixel-wide sRGB preview, compared with the fitting baseline. The optimizer evaluates richer candidate curves and uses the best fit according to its reference loss. Reductions below six anchors also have to satisfy the tolerance relative to the six-point fit used during calibration.
 
 Set a different tolerance with `--control-point-tolerance` (0 requires identical previews). An optional `--max-control-points` sets an upper limit per curve; 0 retains all fitted points. `--quality` controls JPEG output quality (95 by default).
 

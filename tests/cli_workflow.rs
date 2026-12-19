@@ -328,8 +328,6 @@ fn color_negative_fit_migrate_refit_and_render() {
             "fit",
             "color-negative.dng",
             "color-reference.jpg",
-            "--method",
-            "paired",
             "--output",
             "initial.jpg",
         ],
@@ -337,8 +335,8 @@ fn color_negative_fit_migrate_refit_and_render() {
     let fitted = inspect(directory, "color-negative.dng");
     assert_eq!(fitted.version, SETTINGS_VERSION);
     assert_eq!(
-        fitted.color.color_transform,
-        ColorTransform::new(WorkingColorSpace::ProPhotoRgb)
+        fitted.color.color_transform.working_color_space,
+        WorkingColorSpace::ProPhotoRgb
     );
     assert_eq!(fitted.rotation, 0.0);
     assert_eq!(fitted.crop, [0.0, 0.0, 1.0, 1.0]);
@@ -373,7 +371,7 @@ fn color_negative_fit_migrate_refit_and_render() {
     }];
     assert_eq!(migrated.retouches, expected_retouches);
     assert_eq!(migrated.gradients, expected_gradients);
-    assert_eq!(migrated.color.curves, fitted.color.curves);
+    assert_eq!(migrated.color, fitted.color);
     assert_eq!(migrated.crop, fitted.crop);
     assert_eq!(migrated.rotation, fitted.rotation);
 
@@ -392,8 +390,6 @@ fn color_negative_fit_migrate_refit_and_render() {
             "color-reference.jpg",
             "--force",
             "--preserve-edits",
-            "--method",
-            "paired",
             "--output",
             "refit.jpg",
         ],
@@ -453,10 +449,6 @@ fn fits_and_renders_in_each_named_working_space() {
                 "fit",
                 &dng,
                 "color-reference.jpg",
-                "--method",
-                "optimize",
-                "--matrix-fit",
-                "off",
                 "--working-color-space",
                 name,
                 "--max-control-points",
@@ -466,9 +458,14 @@ fn fits_and_renders_in_each_named_working_space() {
                 "--force",
             ],
         );
-        assert!(fitted_output.contains("Matrix fit: off (identity retained)"));
         let mut settings = inspect(directory, &dng);
-        assert_eq!(settings.color.color_transform, ColorTransform::new(space));
+        assert_eq!(settings.color.color_transform.working_color_space, space);
+        let expected_status = if settings.color.color_transform == ColorTransform::new(space) {
+            "identity retained"
+        } else {
+            "adjustment accepted"
+        };
+        assert!(fitted_output.contains(&format!("Matrix fit: perceptual ({expected_status})")));
         run(
             directory,
             &["render", &dng, "--output", "rendered.jpg", "--force"],
@@ -500,47 +497,37 @@ fn optimized_matrix_fits_round_trip_through_embedded_settings() {
     let original = load_dng(&source).unwrap();
     let identity = ColorTransform::new(WorkingColorSpace::ProPhotoRgb);
 
-    for (mode, extra) in [("perceptual", vec![]), ("rgb", vec!["--matrix-fit", "rgb"])] {
-        let dng = format!("{mode}.dng");
-        fs::copy(&source, directory.join(&dng)).unwrap();
-        let mut args = vec![
+    let fitted_output = run(
+        directory,
+        &[
             "fit",
-            &dng,
+            "color-negative.dng",
             "color-reference.jpg",
-            "--method",
-            "optimize",
             "--max-control-points",
             "4",
             "--output",
             "fitted.jpg",
-            "--force",
-        ];
-        args.extend(extra);
-        let fitted_output = run(directory, &args);
-        let settings = inspect(directory, &dng);
-        assert_eq!(settings.version, SETTINGS_VERSION);
-        assert_eq!(
-            settings.color.color_transform.working_color_space,
-            WorkingColorSpace::ProPhotoRgb
-        );
-        assert!(matches!(settings.color.curves, CurveSet::Rgb { .. }));
-        let expected_status = if settings.color.color_transform == identity {
-            "identity retained"
-        } else {
-            "adjustment accepted"
-        };
-        assert!(fitted_output.contains(&format!("Matrix fit: {mode} ({expected_status})")));
+        ],
+    );
+    let settings = inspect(directory, "color-negative.dng");
+    assert!(matches!(settings.color.curves, CurveSet::Rgb { .. }));
+    settings.color.color_transform.prepare().unwrap();
+    let expected_status = if settings.color.color_transform == identity {
+        "identity retained"
+    } else {
+        "adjustment accepted"
+    };
+    assert!(fitted_output.contains(&format!("Matrix fit: perceptual ({expected_status})")));
 
-        run(
-            directory,
-            &["render", &dng, "--output", "rendered.jpg", "--force"],
-        );
-        let fitted = decoded_jpeg(&directory.join("fitted.jpg"));
-        assert_eq!(fitted, decoded_jpeg(&directory.join("rendered.jpg")));
-        assert_eq!(fitted.dimensions(), original.dimensions());
-        assert_eq!(inspect(directory, &dng), settings);
-        assert_eq!(load_dng(&directory.join(&dng)).unwrap(), original);
-    }
+    run(
+        directory,
+        &["render", "color-negative.dng", "--output", "rendered.jpg"],
+    );
+    let fitted = decoded_jpeg(&directory.join("fitted.jpg"));
+    assert_eq!(fitted, decoded_jpeg(&directory.join("rendered.jpg")));
+    assert_eq!(fitted.dimensions(), original.dimensions());
+    assert_eq!(inspect(directory, "color-negative.dng"), settings);
+    assert_eq!(load_dng(&source).unwrap(), original);
 }
 
 #[test]
@@ -557,8 +544,6 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
             "fit",
             "monochrome-negative.dng",
             "monochrome-reference.jpg",
-            "--method",
-            "paired",
             "--output",
             "fitted.jpg",
         ],
@@ -611,8 +596,6 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
             "fit",
             "monochrome-negative.dng",
             "monochrome-reference.jpg",
-            "--method",
-            "optimize",
             "--max-control-points",
             "6",
             "--output",
@@ -633,8 +616,6 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
             "fit",
             "monochrome-negative.dng",
             "monochrome-reference.jpg",
-            "--method",
-            "optimize",
             "--max-control-points",
             "6",
             "--downsample",

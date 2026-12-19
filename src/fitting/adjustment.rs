@@ -1,6 +1,6 @@
 //! Jointly refine an input-only working-space adjustment and compact curves.
 
-use super::{Curves, MatrixFit, Rgb, optimize};
+use super::{Curves, Rgb, optimize};
 use crate::{
     bezier::PreparedBezier,
     color::{ColorTransform, oklab, srgb_to_oklab},
@@ -25,6 +25,10 @@ const DIFFERENCE_STEP: f64 = 0.001;
 const COLOR_GROUPS: usize = 5 * 13 * 3;
 const GROUP_BALANCE_EXPONENT: f64 = 0.35;
 const CANDIDATE_POOL_MULTIPLIER: usize = 8;
+// OKLab differences are scaled by 100. Thresholds and priors use those units.
+const ROBUST_THRESHOLD: f64 = 3.0;
+const MATRIX_PRIOR: f64 = 0.3;
+const BIAS_PRIOR: f64 = 0.25;
 
 #[derive(Clone)]
 struct State {
@@ -82,17 +86,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(state: &State, method: MatrixFit) -> Result<Self> {
-        let matrix_scale = if method == MatrixFit::Perceptual {
-            0.12
-        } else {
-            0.15
-        };
+    fn new(state: &State) -> Result<Self> {
         let mut parameters: Vec<_> = COEFFICIENTS
             .into_iter()
             .map(|(row, col)| Parameter {
                 coordinate: Coordinate::Matrix(row, col),
-                scale: matrix_scale,
+                scale: 0.12,
             })
             .collect();
         let ascending = state.curves.each_ref().map(|curve| {
@@ -235,11 +234,10 @@ struct Samples {
     target: Vec<Rgb>,
     global_weights: Vec<f64>,
     balanced_weights: Vec<f64>,
-    method: MatrixFit,
 }
 
 impl Samples {
-    fn new(scan: &Rgb32FImage, reference: &RgbImage, trim: f64, method: MatrixFit) -> Result<Self> {
+    fn new(scan: &Rgb32FImage, reference: &RgbImage, trim: f64) -> Result<Self> {
         // Look at a larger uniform pool to estimate color frequencies and
         // choose representative pairs. Only MAX_SAMPLES enter the fit loss.
         let (source, encoded) = optimize::sample_pairs(
@@ -305,18 +303,13 @@ impl Samples {
         let balanced_weights = weights(&balanced_mass);
         let target = indices
             .iter()
-            .map(|&i| match method {
-                MatrixFit::Perceptual => labs[i].map(|value| value * 100.0),
-                MatrixFit::Rgb => encoded[i].map(|value| value * 255.0),
-                MatrixFit::Off => unreachable!("Disabled matrix fitting does not sample pixels"),
-            })
+            .map(|&i| labs[i].map(|value| value * 100.0))
             .collect();
         Ok(Self {
             source: indices.iter().map(|&i| source[i]).collect(),
             target,
             global_weights,
             balanced_weights,
-            method,
         })
     }
 
@@ -329,27 +322,19 @@ impl Samples {
             PreparedBezier::new(&state.curves[1]).ok()?,
             PreparedBezier::new(&state.curves[2]).ok()?,
         ];
-        let delta: Vec<_> =
-            self.source
-                .iter()
-                .zip(&self.target)
-                .map(|(&source, &target)| {
-                    let working = transform.to_working_rgb(source);
-                    let mapped =
-                        std::array::from_fn(|channel| curves[channel].evaluate(working[channel]));
-                    let actual = match self.method {
-                        MatrixFit::Perceptual => oklab(transform.from_working_linear_rgb(mapped))
-                            .map(|value| value * 100.0),
-                        MatrixFit::Rgb => transform
-                            .from_working_rgb(mapped)
-                            .map(|value| value * 255.0),
-                        MatrixFit::Off => {
-                            unreachable!("Disabled matrix fitting does not render trials")
-                        }
-                    };
-                    std::array::from_fn(|i| actual[i] - target[i])
-                })
-                .collect();
+        let delta: Vec<_> = self
+            .source
+            .iter()
+            .zip(&self.target)
+            .map(|(&source, &target)| {
+                let working = transform.to_working_rgb(source);
+                let mapped =
+                    std::array::from_fn(|channel| curves[channel].evaluate(working[channel]));
+                let actual =
+                    oklab(transform.from_working_linear_rgb(mapped)).map(|value| value * 100.0);
+                std::array::from_fn(|i| actual[i] - target[i])
+            })
+            .collect();
         delta
             .iter()
             .flatten()
@@ -374,32 +359,6 @@ impl<'a> Objective<'a> {
         Self { samples, weights }
     }
 
-    // Loss units are explicit: OKLab differences are scaled by 100, or
-    // display RGB differences by 255. Thresholds and priors use those units.
-    fn threshold(&self) -> f64 {
-        if self.samples.method == MatrixFit::Perceptual {
-            3.0
-        } else {
-            8.0
-        }
-    }
-
-    fn matrix_prior(&self) -> f64 {
-        if self.samples.method == MatrixFit::Perceptual {
-            0.3
-        } else {
-            0.015
-        }
-    }
-
-    fn bias_prior(&self) -> f64 {
-        if self.samples.method == MatrixFit::Perceptual {
-            0.25
-        } else {
-            0.0
-        }
-    }
-
     fn bias(&self, delta: &[Rgb]) -> Rgb {
         let mut bias = [0.0; 3];
         for (residual, &weight) in delta.iter().zip(&self.samples.global_weights) {
@@ -411,7 +370,7 @@ impl<'a> Objective<'a> {
     }
 
     fn error(&self, delta: &[Rgb], state: &State) -> f64 {
-        let threshold = self.threshold();
+        let threshold = ROBUST_THRESHOLD;
         // Pseudo-Huber: the algebraically equivalent expression avoids
         // cancellation for residuals close to zero.
         let robust =
@@ -420,23 +379,17 @@ impl<'a> Objective<'a> {
             .iter()
             .zip(&self.weights)
             .map(|(d, &weight)| {
-                let error = if self.samples.method == MatrixFit::Perceptual {
-                    robust(d.iter().map(|value| value * value).sum())
-                } else {
-                    d.iter().map(|value| robust(value * value)).sum()
-                };
+                let error = robust(d.iter().map(|value| value * value).sum());
                 error * weight
             })
             .sum::<f64>();
-        if self.bias_prior() > 0.0 {
-            loss += self.bias_prior()
-                * self
-                    .bias(delta)
-                    .iter()
-                    .map(|value| value * value)
-                    .sum::<f64>();
-        }
-        loss + self.matrix_prior()
+        loss += BIAS_PRIOR
+            * self
+                .bias(delta)
+                .iter()
+                .map(|value| value * value)
+                .sum::<f64>();
+        loss + MATRIX_PRIOR
             * state
                 .coefficients()
                 .iter()
@@ -446,39 +399,28 @@ impl<'a> Objective<'a> {
 
     /// Freeze the robust weights while differentiating. The projected line
     /// search evaluates the original nonlinear loss for every trial.
-    fn residual_scales(&self, delta: &[Rgb]) -> Vec<Rgb> {
-        let threshold = self.threshold();
+    fn residual_scales(&self, delta: &[Rgb]) -> Vec<f64> {
+        let threshold = ROBUST_THRESHOLD;
         let scale = |weight: f64, squared: f64| {
             (weight / (1.0 + squared / threshold.powi(2)).sqrt()).sqrt()
         };
         delta
             .iter()
             .zip(&self.weights)
-            .map(|(d, &weight)| {
-                if self.samples.method == MatrixFit::Perceptual {
-                    [scale(weight, d.iter().map(|value| value * value).sum()); 3]
-                } else {
-                    d.map(|value| scale(weight, value * value))
-                }
-            })
+            .map(|(d, &weight)| scale(weight, d.iter().map(|value| value * value).sum()))
             .collect()
     }
 
-    fn residual(&self, delta: &[Rgb], scales: &[Rgb], state: &State) -> Vec<f64> {
+    fn residual(&self, delta: &[Rgb], scales: &[f64], state: &State) -> Vec<f64> {
         let mut residual = Vec::with_capacity(delta.len() * 3 + 9);
-        for (d, scale) in delta.iter().zip(scales) {
-            residual.extend((0..3).map(|c| d[c] * scale[c]));
+        for (d, &scale) in delta.iter().zip(scales) {
+            residual.extend(d.iter().map(|value| value * scale));
         }
-        if self.bias_prior() > 0.0 {
-            residual.extend(
-                self.bias(delta)
-                    .map(|value| value * self.bias_prior().sqrt()),
-            );
-        }
+        residual.extend(self.bias(delta).map(|value| value * BIAS_PRIOR.sqrt()));
         residual.extend(
             state
                 .coefficients()
-                .map(|value| value * self.matrix_prior().sqrt()),
+                .map(|value| value * MATRIX_PRIOR.sqrt()),
         );
         residual
     }
@@ -489,7 +431,7 @@ fn derivative(
     layout: &Layout,
     state: &State,
     objective: &Objective<'_>,
-    scales: &[Rgb],
+    scales: &[f64],
     initial: &[f64],
 ) -> Vec<f64> {
     let trial = |sign| {
@@ -626,7 +568,6 @@ pub(super) fn candidates(
     trim: f64,
     transform: &ColorTransform,
     curves: &CurveSet,
-    method: MatrixFit,
 ) -> Result<Vec<(CurveSet, ColorTransform)>> {
     let CurveSet::Rgb {
         red, green, blue, ..
@@ -634,9 +575,6 @@ pub(super) fn candidates(
     else {
         return Ok(Vec::new());
     };
-    if method == MatrixFit::Off {
-        return Ok(Vec::new());
-    }
     let mut state = State {
         transform: transform.clone(),
         curves: [red.clone(), green.clone(), blue.clone()],
@@ -649,8 +587,8 @@ pub(super) fn candidates(
     {
         return Ok(Vec::new());
     }
-    let layout = Layout::new(&state, method)?;
-    let samples = Samples::new(scan, reference, trim, method)?;
+    let layout = Layout::new(&state)?;
+    let samples = Samples::new(scan, reference, trim)?;
     let mut candidates = Vec::with_capacity(2);
     for balance in [0.30, 0.75] {
         state = refine(state, &Objective::new(&samples, balance), &layout);
@@ -672,8 +610,8 @@ mod tests {
         let reference = RgbImage::from_fn(160, 100, |x, y| {
             Pixel([x as u8, y as u8, ((x + y) % 256) as u8])
         });
-        let a = Samples::new(&scan, &reference, 0.0, MatrixFit::Rgb).unwrap();
-        let b = Samples::new(&scan, &reference, 0.0, MatrixFit::Rgb).unwrap();
+        let a = Samples::new(&scan, &reference, 0.0).unwrap();
+        let b = Samples::new(&scan, &reference, 0.0).unwrap();
         assert_eq!(a.source.len(), optimize::MAX_SAMPLES);
         assert_eq!(a.source, b.source);
         assert_eq!(a.target, b.target);
@@ -731,60 +669,64 @@ mod tests {
         });
         let [red, green, blue] = points.clone();
         let curves = CurveSet::rgb(red, green, blue);
-        let scoring = Samples::new(&scan, &reference, 0.0, MatrixFit::Rgb).unwrap();
         let error = |transform: &ColorTransform, curves: Curves| {
-            scoring
-                .deltas(&State {
-                    transform: transform.clone(),
-                    curves,
+            let transform = transform.prepare().unwrap();
+            let curves = curves
+                .each_ref()
+                .map(|points| PreparedBezier::new(points).unwrap());
+            scan.pixels()
+                .zip(reference.pixels())
+                .map(|(input, target)| {
+                    let working = transform.to_working_rgb(input.0.map(f64::from));
+                    let mapped = std::array::from_fn(|c| curves[c].evaluate(working[c]));
+                    transform
+                        .from_working_rgb(mapped)
+                        .iter()
+                        .zip(target.0)
+                        .map(|(actual, target)| (actual * 255.0 - f64::from(target)).abs())
+                        .sum::<f64>()
                 })
-                .unwrap()
-                .iter()
-                .flatten()
-                .map(|v| v.abs())
                 .sum::<f64>()
-                / (scoring.source.len() * 3) as f64
+                / scan.as_raw().len() as f64
         };
         let before = error(&base, points.clone());
-        for method in [MatrixFit::Rgb, MatrixFit::Perceptual] {
-            let fitted = candidates(&scan, &reference, 0.0, &base, &curves, method).unwrap();
-            assert_eq!(fitted.len(), 2);
-            let mut best = before;
-            for (fit, transform) in fitted {
-                transform.prepare().unwrap();
-                assert_ne!(
-                    transform.input_adjustment_matrix,
-                    base.input_adjustment_matrix
-                );
-                let CurveSet::Rgb {
-                    red, green, blue, ..
-                } = fit
-                else {
-                    panic!("expected RGB curves")
-                };
-                let candidate = [red, green, blue];
-                for (channel, curve) in candidate.iter().enumerate() {
-                    assert_eq!(curve.len(), points[channel].len());
-                    assert!(curve.windows(2).all(|p| p[0][0] < p[1][0]
-                        && if channel == 1 {
-                            p[0][1] <= p[1][1]
-                        } else {
-                            p[0][1] >= p[1][1]
-                        }));
-                }
-                assert!(
-                    transform
-                        .input_adjustment_matrix
-                        .iter()
-                        .all(|row| (row.iter().sum::<f64>() - 1.0).abs() < 1e-12)
-                );
-                best = best.min(error(&transform, candidate));
+        let fitted = candidates(&scan, &reference, 0.0, &base, &curves).unwrap();
+        assert_eq!(fitted.len(), 2);
+        let mut best = before;
+        for (fit, transform) in fitted {
+            transform.prepare().unwrap();
+            assert_ne!(
+                transform.input_adjustment_matrix,
+                base.input_adjustment_matrix
+            );
+            let CurveSet::Rgb {
+                red, green, blue, ..
+            } = fit
+            else {
+                panic!("expected RGB curves")
+            };
+            let candidate = [red, green, blue];
+            for (channel, curve) in candidate.iter().enumerate() {
+                assert_eq!(curve.len(), points[channel].len());
+                assert!(curve.windows(2).all(|p| p[0][0] < p[1][0]
+                    && if channel == 1 {
+                        p[0][1] <= p[1][1]
+                    } else {
+                        p[0][1] >= p[1][1]
+                    }));
             }
             assert!(
-                best < before * 0.8,
-                "{method:?} did not improve RGB error: {before} → {best}"
+                transform
+                    .input_adjustment_matrix
+                    .iter()
+                    .all(|row| (row.iter().sum::<f64>() - 1.0).abs() < 1e-12)
             );
+            best = best.min(error(&transform, candidate));
         }
+        assert!(
+            best < before * 0.8,
+            "Perceptual fit did not improve RGB error: {before} → {best}"
+        );
     }
 
     #[test]
@@ -796,7 +738,7 @@ mod tests {
             transform: ColorTransform::prophoto(),
             curves: std::array::from_fn(|_| points.clone()),
         };
-        let layout = Layout::new(&state, MatrixFit::Rgb).unwrap();
+        let layout = Layout::new(&state).unwrap();
         assert_eq!(
             layout.parameters.len(),
             6 + 3 * 2 * optimize::MAX_MOVABLE_ANCHORS
@@ -814,20 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn monochrome_and_off_propose_no_matrix_fit() {
+    fn monochrome_proposes_no_matrix_fit() {
         let scan = Rgb32FImage::new(2, 2);
         let reference = RgbImage::new(2, 2);
         let base = ColorTransform::prophoto();
         let points = vec![[0.0, 0.0], [1.0, 1.0]];
-        let gray = CurveSet::monochrome(points.clone());
+        let gray = CurveSet::monochrome(points);
         assert!(
-            candidates(&scan, &reference, 0.0, &base, &gray, MatrixFit::Perceptual)
-                .unwrap()
-                .is_empty()
-        );
-        let rgb = CurveSet::rgb(points.clone(), points.clone(), points);
-        assert!(
-            candidates(&scan, &reference, 0.0, &base, &rgb, MatrixFit::Off)
+            candidates(&scan, &reference, 0.0, &base, &gray)
                 .unwrap()
                 .is_empty()
         );
