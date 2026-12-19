@@ -216,6 +216,33 @@ fn multiply(matrix: &Matrix, value: [f64; 3]) -> [f64; 3] {
     matrix.map(|row| row[0] * value[0] + row[1] * value[1] + row[2] * value[2])
 }
 
+// Linear sRGB to OKLab matrices from https://bottosson.github.io/posts/oklab/.
+const LMS: Matrix = [
+    [0.4122214708, 0.5363325363, 0.0514459929],
+    [0.2119034982, 0.6806995451, 0.1073969566],
+    [0.0883024619, 0.2817188376, 0.6299787005],
+];
+const OKLAB: Matrix = [
+    [0.2104542553, 0.7936177850, -0.0040720468],
+    [1.9779984951, -2.4285922050, 0.4505937099],
+    [0.0259040371, 0.7827717662, -0.8086757660],
+];
+
+/// Convert linear sRGB to OKLab.
+pub(crate) fn oklab(linear_rgb: [f64; 3]) -> [f64; 3] {
+    multiply(&OKLAB, multiply(&LMS, linear_rgb).map(f64::cbrt))
+}
+
+/// Decode display-encoded sRGB and convert it to OKLab.
+pub(crate) fn srgb_to_oklab(encoded: [f64; 3]) -> [f64; 3] {
+    oklab(encoded.map(srgb_decode))
+}
+
+/// Decode 8-bit display-encoded sRGB and convert it to OKLab.
+pub(crate) fn srgb8_to_oklab(encoded: [u8; 3]) -> [f64; 3] {
+    srgb_to_oklab(encoded.map(|value| f64::from(value) / 255.0))
+}
+
 fn matrix_scale(matrix: &Matrix) -> f64 {
     matrix
         .iter()
@@ -441,6 +468,48 @@ mod tests {
                 assert!((restored - linear).abs() < 1e-8, "{space:?}");
             }
         }
+    }
+
+    #[test]
+    fn oklab_matches_reference_values_for_linear_srgb() {
+        for (linear, expected) in [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            (
+                [1.0, 1.0, 1.0],
+                [
+                    0.9999999934735461,
+                    8.095285553011422e-11,
+                    3.727390762708893e-08,
+                ],
+            ),
+            (
+                [0.12, 0.021, 0.009],
+                [
+                    0.3547526956055687,
+                    0.07074954289773566,
+                    0.052223900935985695,
+                ],
+            ),
+            (
+                [0.9, 0.03, 0.1],
+                [0.6323343006501498, 0.21756524916200515, 0.06229291669443272],
+            ),
+        ] {
+            for (actual, expected) in oklab(linear).into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12, "{linear:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn display_encoded_oklab_reuses_srgb_decoding() {
+        let encoded = [0.2, 0.6, 0.9];
+        assert_eq!(srgb_to_oklab(encoded), oklab(encoded.map(srgb_decode)));
+        let eight_bit = [51, 153, 230];
+        assert_eq!(
+            srgb8_to_oklab(eight_bit),
+            srgb_to_oklab(eight_bit.map(|value| f64::from(value) / 255.0))
+        );
     }
 
     #[test]

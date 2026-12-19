@@ -2,7 +2,7 @@
 
 use super::{Curves, Point, Rgb, quantile, sort_values};
 use crate::bezier::PreparedBezier;
-use crate::color::{PreparedTransform, srgb_decode};
+use crate::color::{PreparedTransform, oklab, srgb_decode, srgb8_to_oklab};
 use anyhow::{Result, ensure};
 use image::{Rgb32FImage, RgbImage};
 use rand::{SeedableRng, rngs::StdRng, seq::index};
@@ -11,25 +11,6 @@ use rayon::prelude::*;
 pub(super) const MAX_SAMPLES: usize = 12_000;
 pub(super) const MAX_MOVABLE_ANCHORS: usize = 12;
 const SCORE_CHUNK_SIZE: usize = 512;
-
-const LMS: [[f64; 3]; 3] = [
-    [0.4122214708, 0.5363325363, 0.0514459929],
-    [0.2119034982, 0.6806995451, 0.1073969566],
-    [0.0883024619, 0.2817188376, 0.6299787005],
-];
-const OKLAB: [[f64; 3]; 3] = [
-    [0.2104542553, 0.7936177850, -0.0040720468],
-    [1.9779984951, -2.4285922050, 0.4505937099],
-    [0.0259040371, 0.7827717662, -0.8086757660],
-];
-
-fn matrix_product(matrix: [[f64; 3]; 3], rgb: Rgb) -> Rgb {
-    matrix.map(|row| row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2])
-}
-
-pub(super) fn oklab(linear_rgb: Rgb) -> Rgb {
-    matrix_product(OKLAB, matrix_product(LMS, linear_rgb).map(f64::cbrt))
-}
 
 /// Map a sampling-grid pixel center to the nearest actual pixel center in an
 /// aligned image. Integer arithmetic avoids rounding at image boundaries.
@@ -106,11 +87,7 @@ fn sample_rgb_pairs(
             f64::from(input[1]),
             f64::from(input[2]),
         ]);
-        let lab = oklab([
-            srgb_decode(f64::from(output[0]) / 255.0),
-            srgb_decode(f64::from(output[1]) / 255.0),
-            srgb_decode(f64::from(output[2]) / 255.0),
-        ]);
+        let lab = srgb8_to_oklab([output[0], output[1], output[2]]);
         (working, lab)
     })
 }
