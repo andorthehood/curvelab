@@ -98,9 +98,9 @@ The refit uses the current CurveLab retouches and gradients on the uncropped lin
 Automatic fitting works with both positives and negatives. It determines the direction of each curve from corresponding pixels in the DNG and reference image.
 
 - `paired` (default) estimates monotonic curves from corresponding pixels after alignment.
-- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. No extra correction parameters are stored.
+- `optimize` starts with paired curves and refines both coordinates of the anchors against perceptual OKLab color differences. It gives uncommon hue and lightness combinations more weight while retaining the whole image's color fidelity. No extra correction parameters are stored.
 
-Fitting samples a reduced-resolution version of the images. Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
+The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding native-resolution pixel pairs, selected reproducibly from the aligned images. When the images have different resolutions, it samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image. Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
 
 The default tolerance is 12 out of 255 RGB levels. It limits the largest absolute difference in any RGB channel at any pixel of an 800-pixel-wide sRGB preview, compared with the fitting baseline. Optimized fitting evaluates richer candidate curves and uses the best fit according to its existing reference loss. Reductions below six anchors also have to satisfy the tolerance relative to the six-point fit used during calibration.
 
