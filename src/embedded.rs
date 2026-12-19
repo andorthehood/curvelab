@@ -511,11 +511,7 @@ fn default_settings() -> Settings {
         0.0,
         [0.0, 0.0, 1.0, 1.0],
         ColorTransform::prophoto(),
-        CurveSet::Rgb {
-            red: identity.clone(),
-            green: identity.clone(),
-            blue: identity,
-        },
+        CurveSet::rgb(identity.clone(), identity.clone(), identity),
     )
 }
 
@@ -645,11 +641,7 @@ mod tests {
             rotation,
             [0.0, 0.0, 1.0, 1.0],
             ColorTransform::prophoto(),
-            CurveSet::Rgb {
-                red: anchors.clone(),
-                green: anchors.clone(),
-                blue: anchors,
-            },
+            CurveSet::rgb(anchors.clone(), anchors.clone(), anchors),
         )
     }
 

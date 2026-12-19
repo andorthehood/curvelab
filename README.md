@@ -76,7 +76,7 @@ curvelab copy-settings graded.dng next-scan.dng
 curvelab render next-scan.dng -o next-photo.jpg
 ```
 
-Add `--keys` to select other top-level settings or narrower dot-separated object paths. The flag accepts comma-separated keys and can be repeated. Anchor arrays, matrices and lists of local edits are copied in their entirety. A nested path must exist in both settings objects. Copy `color.curves` as a whole to change the curve mode between RGB and monochrome.
+Add `--keys` to select other top-level settings or narrower dot-separated object paths. The flag accepts comma-separated keys and can be repeated. Anchor arrays, matrices and lists of local edits are copied in their entirety. A nested path must exist in both settings objects. Copy `color.curves` as a whole to transfer the interpolation method and anchors together, including when changing between RGB and monochrome.
 
 ```sh
 curvelab copy-settings graded.dng next-scan.dng --keys color,crop,rotation --force
@@ -152,7 +152,7 @@ The fitter aligns the images automatically, checking both contrast polarities an
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the original image samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires a `color` object, geometry, and `retouches` and `gradients` arrays. The `color` object contains the interpolation method, display color space, working-space transform and a `curves` object with an explicit mode. Its `color_transform` requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image. The current schema strictly requires this grouped layout and rejects unknown or missing fields.
+Version 1 requires a `color` object, geometry, and `retouches` and `gradients` arrays. The `color` object contains the display color space, working-space transform and a `curves` object with an explicit mode, interpolation method and anchor coordinates. Its `color_transform` requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image. The current schema strictly requires this grouped layout and rejects unknown or missing fields.
 
 ```json
 {
@@ -160,7 +160,6 @@ Version 1 requires a `color` object, geometry, and `retouches` and `gradients` a
   "rotation": 0.35,
   "crop": [0.04, 0.12, 0.90, 0.94],
   "color": {
-    "curve_interpolation": "pchip_bezier",
     "display_color_space": "srgb",
     "color_transform": {
       "working_color_space": "prophoto_rgb",
@@ -172,6 +171,7 @@ Version 1 requires a `color` object, geometry, and `retouches` and `gradients` a
     },
     "curves": {
       "mode": "rgb",
+      "interpolation": "pchip_bezier",
       "red": [[0, 1], [0.2, 0.45], [1, 0]],
       "green": [[0, 1], [0.2, 0.6], [1, 0]],
       "blue": [[0, 1], [0.2, 0.7], [1, 0]]
@@ -187,6 +187,7 @@ For monochrome settings, the `color.curves` object has this form:
 ```json
 {
   "mode": "monochrome",
+  "interpolation": "pchip_bezier",
   "gray": [[0, 1], [0.2, 0.55], [1, 0]]
 }
 ```
@@ -197,7 +198,7 @@ ProPhoto RGB uses D50 Bradford adaptation and its standard 1.8 gamma with a line
 
 Monochrome mode uses the neutral gray axis of the same working-space transfer function. Its matrix must preserve neutral gray, and the renderer applies the single intensity curve to a neutral input image and produces equal sRGB channels.
 
-Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `pchip_bezier` and `srgb`. Export quality is provided separately through `--quality`.
+Each curve contains `[x, y]` Bézier anchors in the range 0–1 with strictly increasing x coordinates. `pchip_bezier` derives shape-preserving cubic Bézier tangents using piecewise cubic Hermite interpolation (PCHIP) and extends the endpoints constantly. Shifting a descending curve's x coordinates to the right brightens that channel. Coordinates and color transforms use double precision. Version 1 requires `color.curves.interpolation` to be `pchip_bezier` and `color.display_color_space` to be `srgb`. Export quality is provided separately through `--quality`.
 
 The retouch array is empty for an unretouched fit. Classical spots specify their mode, `clone` or `heal`, and the donor and mask geometry. An elliptical clone has this structure:
 

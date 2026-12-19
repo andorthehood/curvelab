@@ -171,13 +171,15 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         settings.color.color_transform.working_color_space.label()
     );
     match &settings.color.curves {
-        CurveSet::Rgb { red, green, blue } => println!(
+        CurveSet::Rgb {
+            red, green, blue, ..
+        } => println!(
             "Control points: red {}, green {}, blue {}",
             red.len(),
             green.len(),
             blue.len()
         ),
-        CurveSet::Monochrome { gray } => println!("Control points: gray {}", gray.len()),
+        CurveSet::Monochrome { gray, .. } => println!("Control points: gray {}", gray.len()),
     }
     println!("Settings embedded in: {}", args.dng.display());
     println!(
