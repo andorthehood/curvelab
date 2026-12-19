@@ -248,47 +248,6 @@ fn fits_and_renders_in_each_named_working_space() {
 }
 
 #[test]
-fn optimized_adjustment_is_embedded_and_used_for_rendering() {
-    let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
-    let directory = temp.path();
-    run(
-        directory,
-        &[
-            "fit",
-            "color-negative.dng",
-            "color-reference.jpg",
-            "--method",
-            "optimize",
-            "--working-color-space",
-            "prophoto-rgb",
-            "--optimize-matrix",
-            "--max-control-points",
-            "4",
-            "--output",
-            "fitted.jpg",
-        ],
-    );
-    let settings = inspect(directory, "color-negative.dng");
-    assert_eq!(
-        settings.color_transform.working_color_space,
-        WorkingColorSpace::ProPhotoRgb
-    );
-    settings.validate().unwrap();
-    let CurveSet::Rgb { red, green, blue } = &settings.curves else {
-        panic!("Expected RGB curves");
-    };
-    assert!([red, green, blue].iter().all(|points| points.len() <= 4));
-    run(
-        directory,
-        &["render", "color-negative.dng", "--output", "rendered.jpg"],
-    );
-    assert_eq!(
-        decoded_jpeg(&directory.join("fitted.jpg")),
-        decoded_jpeg(&directory.join("rendered.jpg"))
-    );
-}
-
-#[test]
 fn monochrome_negative_fits_and_renders_neutral_pixels() {
     let temp = with_fixtures(&["monochrome-negative.dng", "monochrome-reference.jpg"]);
     let directory = temp.path();

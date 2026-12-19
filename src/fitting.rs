@@ -1,6 +1,5 @@
 //! Fit compact curves in the selected working space to aligned image pairs.
 
-mod adjustment;
 mod optimize;
 mod simplify;
 
@@ -183,34 +182,6 @@ pub fn fit_curves(
         return Ok(candidate);
     }
     Ok(baseline)
-}
-
-/// Fit curves and then refine their coordinates jointly with the relative
-/// color adjustment matrix. The starting working space and selected control
-/// point count remain fixed. A monochrome fit retains its starting transform.
-pub fn fit_curves_and_adjustment(
-    scan: &Rgb32FImage,
-    reference: &RgbImage,
-    options: &FitOptions,
-) -> Result<(CurveSet, ColorTransform)> {
-    ensure!(
-        options.method == FitMethod::Optimize,
-        "Optimizing the color adjustment matrix requires the optimize fitting method"
-    );
-    let mut curves = fit_curves(scan, reference, options)?;
-    let mut transform = options.color_transform.clone();
-    if matches!(curves, CurveSet::Rgb { .. }) {
-        let (optimizer_scan, optimizer_reference) =
-            optimizer_pair(scan, reference, options.method, options.downsample)?;
-        adjustment::refine(
-            &optimizer_scan,
-            &optimizer_reference,
-            options.trim,
-            &mut transform,
-            &mut curves,
-        )?;
-    }
-    Ok((curves, transform))
 }
 
 /// Prepare the optimizer's sampling images once per fit, preserving the
@@ -842,34 +813,6 @@ mod tests {
         .unwrap();
         let optimized_preview = preview(&scan, &optimized, &color_transform).unwrap();
         assert!(maximum_channel_difference(&optimized_preview, &reference) <= 1);
-    }
-
-    #[test]
-    fn joint_adjustment_requires_optimize_and_preserves_monochrome_fits() {
-        let scan = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
-        let reference = RgbImage::from_fn(8, 8, |x, y| Pixel([220 - (x + y) as u8 * 8; 3]));
-        let error =
-            fit_curves_and_adjustment(&scan, &reference, &FitOptions::default()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Optimizing the color adjustment matrix requires the optimize fitting method"
-        );
-
-        let mut color_transform = ColorTransform::new(WorkingColorSpace::DisplayP3);
-        color_transform.adjustment_matrix[0] = [0.9, 0.05, 0.05];
-        let options = FitOptions {
-            method: FitMethod::Optimize,
-            max_control_points: Some(4),
-            color_transform: color_transform.clone(),
-            ..FitOptions::default()
-        };
-        let ordinary = fit_curves(&scan, &reference, &options).unwrap();
-        assert!(matches!(ordinary, CurveSet::Monochrome { .. }));
-
-        let (curves, fitted_transform) =
-            fit_curves_and_adjustment(&scan, &reference, &options).unwrap();
-        assert_eq!(curves, ordinary);
-        assert_eq!(fitted_transform, color_transform);
     }
 
     #[test]

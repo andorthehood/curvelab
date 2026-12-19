@@ -11,7 +11,6 @@ use rayon::prelude::*;
 const MAX_SAMPLES: usize = 12_000;
 pub(super) const MAX_MOVABLE_ANCHORS: usize = 12;
 const SCORE_CHUNK_SIZE: usize = 512;
-pub(super) const HUBER_THRESHOLD: f64 = 0.08;
 
 const LMS: [[f64; 3]; 3] = [
     [0.4122214708, 0.5363325363, 0.0514459929],
@@ -28,7 +27,7 @@ fn matrix_product(matrix: [[f64; 3]; 3], rgb: Rgb) -> Rgb {
     matrix.map(|row| row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2])
 }
 
-pub(super) fn oklab(linear_rgb: Rgb) -> Rgb {
+fn oklab(linear_rgb: Rgb) -> Rgb {
     matrix_product(OKLAB, matrix_product(LMS, linear_rgb).map(f64::cbrt))
 }
 
@@ -47,7 +46,7 @@ fn corresponding_pixel(coordinate: u32, grid_extent: u32, image_extent: u32) -> 
     ((u64::from(coordinate) * image_extent + image_extent / 2) / u64::from(grid_extent)) as u32
 }
 
-pub(super) fn sample_pairs<S: Send, T: Send>(
+fn sample_pairs<S: Send, T: Send>(
     scan: &Rgb32FImage,
     reference: &RgbImage,
     trim: f64,
@@ -124,7 +123,7 @@ fn sample_rgb_pairs(
 
 /// Partially compensate for uncommon hue and lightness combinations while
 /// retaining the whole image's brightness and colour fidelity.
-pub(super) fn color_weights(target_lab: &[Rgb]) -> Vec<f64> {
+fn color_weights(target_lab: &[Rgb]) -> Vec<f64> {
     const HUE_GROUPS: usize = 13;
     const LIGHTNESS_GROUPS: usize = 4;
     let groups: Vec<_> = target_lab
@@ -196,8 +195,8 @@ fn score(
     loss + 0.25 * (bias_a * bias_a + bias_b * bias_b)
 }
 
-pub(super) fn robust_loss(distance_squared: f64) -> f64 {
-    let threshold = HUBER_THRESHOLD;
+fn robust_loss(distance_squared: f64) -> f64 {
+    let threshold = 0.08;
     if distance_squared <= threshold * threshold {
         distance_squared
     } else {
@@ -277,37 +276,6 @@ pub(super) fn refine_gray(
     )
 }
 
-/// Bounds that preserve increasing x positions and the selected y direction.
-pub(super) fn anchor_bounds(
-    curve: &[Point],
-    index: usize,
-    axis: usize,
-    ascending: bool,
-) -> (f64, f64) {
-    if axis == 0 {
-        let low = if index > 0 {
-            curve[index - 1][0] + 1e-8
-        } else {
-            0.0
-        };
-        let high = if index + 1 < curve.len() {
-            curve[index + 1][0] - 1e-8
-        } else {
-            1.0
-        };
-        (low, high)
-    } else {
-        let previous = index.checked_sub(1).map(|i| curve[i][1]);
-        let next = curve.get(index + 1).map(|p| p[1]);
-        let (low, high) = if ascending {
-            (previous, next)
-        } else {
-            (next, previous)
-        };
-        (low.unwrap_or(0.0), high.unwrap_or(1.0))
-    }
-}
-
 /// Refine the chosen number of curves using coordinate descent, preserving
 /// monotone anchors. RGB uses three independent curves and monochrome one.
 fn refine_anchors<const N: usize>(
@@ -379,7 +347,28 @@ fn refine_anchors<const N: usize>(
                 for &index in &movable[channel] {
                     for (axis, step) in [(0, widths[channel] * fraction), (1, vertical_step)] {
                         for direction in [-1.0, 1.0] {
-                            let (low, high) = anchor_bounds(curve, index, axis, ascending[channel]);
+                            let (low, high) = if axis == 0 {
+                                let low = if index > 0 {
+                                    curve[index - 1][0] + 1e-8
+                                } else {
+                                    0.0
+                                };
+                                let high = if index + 1 < curve.len() {
+                                    curve[index + 1][0] - 1e-8
+                                } else {
+                                    1.0
+                                };
+                                (low, high)
+                            } else {
+                                let previous = index.checked_sub(1).map(|i| curve[i][1]);
+                                let next = curve.get(index + 1).map(|p| p[1]);
+                                let (low, high) = if ascending[channel] {
+                                    (previous, next)
+                                } else {
+                                    (next, previous)
+                                };
+                                (low.unwrap_or(0.0), high.unwrap_or(1.0))
+                            };
                             let coordinate = curve[index][axis];
                             if low > high {
                                 continue;

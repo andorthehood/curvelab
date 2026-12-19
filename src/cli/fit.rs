@@ -7,7 +7,6 @@ use curvelab::{
     embedded::{has_settings, read_settings, write_settings},
     fitting::{
         DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitMethod, FitOptions, fit_curves,
-        fit_curves_and_adjustment,
     },
     geometry::apply_geometry,
     jpeg::load_reference,
@@ -43,9 +42,6 @@ pub(super) struct FitArgs {
     /// Working color space for the fitted curves.
     #[arg(long, value_enum, default_value = "prophoto-rgb")]
     working_color_space: WorkingColorSpace,
-    /// Jointly refine the relative color adjustment matrix and RGB curves (requires --method optimize).
-    #[arg(long)]
-    optimize_matrix: bool,
     /// Optimizer sampling downsampling factor (1 uses native resolution, 2 halves both dimensions).
     #[arg(long, default_value_t = DEFAULT_DOWNSAMPLE)]
     downsample: f64,
@@ -72,10 +68,6 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     ensure!(
         args.downsample.is_finite() && args.downsample >= 1.0,
         "--downsample must be finite and at least 1"
-    );
-    ensure!(
-        !args.optimize_matrix || args.method == FitMethod::Optimize,
-        "--optimize-matrix requires --method optimize"
     );
     let output_path = args
         .options
@@ -118,15 +110,8 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         downsample: args.downsample,
         color_transform: ColorTransform::new(args.working_color_space),
     };
-    let (curves, color_transform) = if args.optimize_matrix {
-        fit_curves_and_adjustment(&scan, &reference, &fit_options)?
-    } else {
-        (
-            fit_curves(&scan, &reference, &fit_options)?,
-            fit_options.color_transform,
-        )
-    };
-    let mut settings = Settings::new(rotation, crop, color_transform, curves);
+    let curves = fit_curves(&scan, &reference, &fit_options)?;
+    let mut settings = Settings::new(rotation, crop, fit_options.color_transform, curves);
     if let Some(existing) = existing {
         settings.retouches = existing.retouches;
         settings.gradients = existing.gradients;
@@ -252,47 +237,6 @@ mod tests {
                 "unknown",
             ])
             .is_err()
-        );
-    }
-
-    #[test]
-    fn matrix_optimization_is_opt_in_and_requires_optimize() {
-        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
-        let Command::Fit(args) = cli.command else {
-            panic!("Expected fit command");
-        };
-        assert!(!args.optimize_matrix);
-
-        let cli = Cli::try_parse_from([
-            "curvelab",
-            "fit",
-            "scan.dng",
-            "reference.jpg",
-            "--method",
-            "optimize",
-            "--optimize-matrix",
-        ])
-        .unwrap();
-        let Command::Fit(args) = cli.command else {
-            panic!("Expected fit command");
-        };
-        assert!(args.optimize_matrix);
-        assert_eq!(args.method, FitMethod::Optimize);
-
-        let cli = Cli::try_parse_from([
-            "curvelab",
-            "fit",
-            "scan.dng",
-            "reference.jpg",
-            "--optimize-matrix",
-        ])
-        .unwrap();
-        let Command::Fit(args) = cli.command else {
-            panic!("Expected fit command");
-        };
-        assert_eq!(
-            run(args).unwrap_err().to_string(),
-            "--optimize-matrix requires --method optimize"
         );
     }
 

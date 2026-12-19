@@ -102,7 +102,7 @@ Automatic fitting works with both positives and negatives. It determines the dir
 
 Select the curve working space with `--working-color-space prophoto-rgb` (the default), `adobe-rgb`, `display-p3`, `rec2020`, or `linear-srgb`. The reference colors and rendered JPEG use sRGB in every case.
 
-With `--method optimize`, the optional `--optimize-matrix` flag jointly refines the relative adjustment matrix and the selected RGB curve anchors. The adjustment starts at identity and the optimizer favors small departures while preserving the neutral gray axis. The fitted matrix and curve coordinates are embedded together. Monochrome fits use the standard working-space transfer function and keep the identity adjustment.
+Fitting embeds the identity adjustment matrix alongside the named working space and fitted curves. To customize the relative adjustment matrix, edit the `color_transform.adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
 
 The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding pixel pairs, selected reproducibly from the aligned images. `--downsample` sets the optimizer sampling factor, with a default of 2 that halves each dimension of the smaller aligned image. The factor can be fractional and must be at least 1. Use `--downsample 1` to sample at native resolution. In that case, when the images have different resolutions, optimization samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image.
 
