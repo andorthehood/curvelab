@@ -1,6 +1,8 @@
 # CurveLab
 
-A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in a selectable RGB working space (ProPhoto RGB by default), stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution. The library exposes the same pipeline for a future image editor.
+A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in a selectable RGB working space (ProPhoto RGB by default), stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution.
+
+The Cargo workspace contains the [`curvelab-cli` application](apps/cli/) and the [`curvelab-core` library](crates/curvelab-core/). The CLI uses the library for image processing and settings storage.
 
 CurveLab currently accepts linear RGB and monochrome DNGs from scanners or cameras. Camera mosaic DNGs require demosaicing first; built-in demosaicing is a future addition.
 
@@ -26,31 +28,31 @@ git lfs pull
 cargo build --release --locked
 ```
 
-The executable is `target/release/curvelab`. You can also install it with `cargo install --path . --locked`. See the [OpenCV Rust installation instructions](https://github.com/twistedfall/opencv-rust/blob/master/INSTALL.md) for other platforms or custom OpenCV installations.
+The executable is `target/release/curvelab`. You can also install it from the workspace root with `cargo install --path apps/cli --locked`. See the [OpenCV Rust installation instructions](https://github.com/twistedfall/opencv-rust/blob/master/INSTALL.md) for other platforms or custom OpenCV installations.
 
 ## Try the synthetic examples
 
-Two entirely synthetic linear DNG/reference JPEG pairs are available in [`tests/fixtures`](tests/fixtures), totaling under 800 KB. They are also used by the CLI integration tests.
+Two entirely synthetic linear DNG/reference JPEG pairs are available in [`apps/cli/tests/fixtures`](apps/cli/tests/fixtures), totaling under 800 KB. They are also used by the CLI integration tests.
 
-![Synthetic color reference](tests/fixtures/color-reference.jpg)
+![Synthetic color reference](apps/cli/tests/fixtures/color-reference.jpg)
 
 The RGB example contains a clone spot and a linear exposure gradient recorded in Lightroom XMP. Try the entire fitting, migration and rendering workflow from the repository root after building the CLI. Copy the DNG into a temporary directory because fitting and migration embed settings in the input file.
 
 ```sh
 demo_dir=$(mktemp -d)
-cp tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
-target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg
+cp apps/cli/tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
+target/release/curvelab fit "$demo_dir/color-negative.dng" apps/cli/tests/fixtures/color-reference.jpg
 target/release/curvelab migrate-lightroom-retouching "$demo_dir/color-negative.dng"
 target/release/curvelab migrate-lightroom-gradients "$demo_dir/color-negative.dng"
-target/release/curvelab fit "$demo_dir/color-negative.dng" tests/fixtures/color-reference.jpg --force --preserve-edits
+target/release/curvelab fit "$demo_dir/color-negative.dng" apps/cli/tests/fixtures/color-reference.jpg --force --preserve-edits
 target/release/curvelab render "$demo_dir/color-negative.dng" -o "$demo_dir/rendered.jpg"
 ```
 
-The rendered image is `$demo_dir/rendered.jpg`. For a minimal fitting example using a monochrome DNG without Lightroom metadata, use the [monochrome reference](tests/fixtures/monochrome-reference.jpg) and its paired DNG.
+The rendered image is `$demo_dir/rendered.jpg`. For a minimal fitting example using a monochrome DNG without Lightroom metadata, use the [monochrome reference](apps/cli/tests/fixtures/monochrome-reference.jpg) and its paired DNG.
 
 ```sh
-cp tests/fixtures/monochrome-negative.dng "$demo_dir/monochrome-negative.dng"
-target/release/curvelab fit "$demo_dir/monochrome-negative.dng" tests/fixtures/monochrome-reference.jpg
+cp apps/cli/tests/fixtures/monochrome-negative.dng "$demo_dir/monochrome-negative.dng"
+target/release/curvelab fit "$demo_dir/monochrome-negative.dng" apps/cli/tests/fixtures/monochrome-reference.jpg
 ```
 
 ## CLI
@@ -306,10 +308,10 @@ The linear gradient uses a smoothstep transition between its zero and full point
 ## Tests
 
 ```sh
-cargo test --release --locked
+cargo test --workspace --release --locked
 ```
 
-Run the end-to-end CLI tests on the synthetic linear DNG/reference pairs with `cargo test --release --locked --test cli_workflow`.
+Run the end-to-end CLI tests on the synthetic linear DNG/reference pairs with `cargo test -p curvelab-cli --release --locked --test cli_workflow`.
 
 ## License
 

@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-use curvelab::{
+use curvelab_core::{
     color::{ColorTransform, WorkingColorSpace},
     embedded::write_settings,
     jpeg::save_jpeg,

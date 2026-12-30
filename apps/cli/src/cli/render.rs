@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Args;
-use curvelab::{embedded::read_settings, renderer::render, scan::load_dng};
+use curvelab_core::{embedded::read_settings, renderer::render, scan::load_dng};
 
 use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
 

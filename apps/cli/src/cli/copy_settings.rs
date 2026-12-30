@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab::embedded::copy_settings;
+use curvelab_core::embedded::copy_settings;
 
 #[derive(Args)]
 pub(super) struct CopySettingsArgs {

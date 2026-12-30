@@ -1,7 +1,6 @@
 //! Named working-space transforms from normalized linear scanner RGB.
 
 use anyhow::{Result, ensure};
-use clap::ValueEnum;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -9,22 +8,17 @@ type Matrix = [[f64; 3]; 3];
 
 const IDENTITY_MATRIX: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum WorkingColorSpace {
     #[serde(rename = "prophoto_rgb")]
-    #[value(name = "prophoto-rgb")]
     ProPhotoRgb,
     #[serde(rename = "adobe_rgb")]
-    #[value(name = "adobe-rgb")]
     AdobeRgb,
     #[serde(rename = "display_p3")]
-    #[value(name = "display-p3")]
     DisplayP3,
     #[serde(rename = "rec2020")]
-    #[value(name = "rec2020")]
     Rec2020,
     #[serde(rename = "linear_srgb")]
-    #[value(name = "linear-srgb")]
     LinearSrgb,
 }
 
