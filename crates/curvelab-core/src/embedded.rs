@@ -527,7 +527,7 @@ pub(crate) fn update_settings_from_xmp(
         let doc = parse_xml(&xml)?;
         let rdf = rdf_root(&doc)?;
         let mut settings = settings_from_rdf(rdf)
-            .context("Migration requires current CurveLab settings; run fit first (use --force to replace older settings)")?;
+            .context("Migration requires valid CurveLab settings; run fit first")?;
         if !edit(snapshot, rdf, &mut settings)? {
             return Ok(None);
         }
