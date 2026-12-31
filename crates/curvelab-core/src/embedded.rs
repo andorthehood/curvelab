@@ -15,8 +15,8 @@ use tempfile::{Builder, TempPath};
 
 use crate::{
     color::ColorTransform,
+    dng::decoded_dimensions,
     saved_patch::validate_saved_patch,
-    scan::decoded_dimensions,
     settings::{CurveSet, PatchMask, RetouchOperation, Settings},
     tiff_xmp::{
         BigTableReader, merge_bigtable_blocks, read_packet, read_packet_from, write_packet,
@@ -657,7 +657,7 @@ fn rewrite_settings_packet(
 mod tests {
     use super::*;
     use crate::{
-        color::ColorTransform, scan::load_dng, settings::CurveSet, tiff_xmp::read_bigtable_blocks,
+        color::ColorTransform, dng::load_dng, settings::CurveSet, tiff_xmp::read_bigtable_blocks,
     };
     use rawler::formats::tiff::{Value, writer::TiffWriter};
 
@@ -791,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn creates_xmp_and_preserves_scanner_pixels_and_permissions() {
+    fn creates_xmp_and_preserves_dng_pixels_and_permissions() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
         fixture(&path, None);

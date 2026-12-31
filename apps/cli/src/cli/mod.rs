@@ -31,7 +31,7 @@ struct Cli {
 enum Command {
     /// Align the images, fit curves, embed the settings in the DNG and render a new JPEG.
     Fit(FitArgs),
-    /// Render a scan using its embedded settings.
+    /// Render a DNG using its embedded settings.
     Render(RenderArgs),
     /// Print a DNG's embedded settings as JSON.
     Inspect(InspectArgs),

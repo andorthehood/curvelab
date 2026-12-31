@@ -1,4 +1,4 @@
-//! Named working-space transforms from normalized linear scanner RGB.
+//! Named working-space transforms from normalized linear source RGB.
 
 use crate::bezier::PreparedBezier;
 use anyhow::{Result, ensure};
@@ -135,7 +135,7 @@ impl ColorTransform {
         Self::new(WorkingColorSpace::ProPhotoRgb)
     }
 
-    /// Convert linear scanner RGB to standard linear working RGB, then adjust the input.
+    /// Convert linear source RGB to standard linear working RGB, then adjust the input.
     pub fn effective_input_matrix(&self) -> Matrix {
         let standard = self.working_color_space.base_matrix();
         self.input_adjustment_matrix.map(|row| {
@@ -355,7 +355,7 @@ impl PreparedRgb {
 }
 
 impl PreparedTransform {
-    /// Convert normalized linear scanner RGB to encoded working coordinates.
+    /// Convert normalized linear source RGB to encoded working coordinates.
     pub fn to_working_rgb(&self, linear_rgb: [f64; 3]) -> [f64; 3] {
         multiply(&self.input_matrix, linear_rgb).map(|component| self.to_working_gray(component))
     }

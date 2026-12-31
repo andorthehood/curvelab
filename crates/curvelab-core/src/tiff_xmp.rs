@@ -658,7 +658,7 @@ pub(crate) fn write_packet(path: &Path, packet: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    const RAW: &[u8] = b"unchanged scanner sample bytes and preview data";
+    const RAW: &[u8] = b"unchanged DNG sample bytes and preview data";
     const ROOT: u64 = 128;
     const NEXT: u32 = 96;
     const DIGEST_A: &str = "0123456789abcdef0123456789abcdef";

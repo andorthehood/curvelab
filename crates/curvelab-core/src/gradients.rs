@@ -1,4 +1,4 @@
-//! Exposure gradients in the original scanner's pixel space.
+//! Exposure gradients in the original image’s pixel space.
 
 use anyhow::{Context, Result, ensure};
 use image::Rgb32FImage;
@@ -6,8 +6,8 @@ use rayon::prelude::*;
 
 use crate::settings::{Gradient, GradientMask};
 
-// Coordinates use a common physical scale (the longer scanner dimension),
-// preserving distances and angles on non-square scans.
+// Coordinates use a common physical scale (the longer image dimension),
+// preserving distances and angles on non-square images.
 enum Mask {
     Linear {
         origin: [f64; 2],
@@ -109,7 +109,7 @@ impl PreparedGradient {
             } => {
                 let dx = x - center[0];
                 let dy = y - center[1];
-                // Undo ellipse rotation in the scanner's y-down pixel space.
+                // Undo ellipse rotation in the image’s y-down pixel space.
                 let rx = (dx * cosine + dy * sine) / radii[0];
                 let ry = (-dx * sine + dy * cosine) / radii[1];
                 let radius = rx.hypot(ry);
@@ -129,11 +129,11 @@ impl PreparedGradient {
 /// Apply spatial exposure adjustments before geometry and tone mapping.
 /// Exposure stops add where gradients overlap, so the input remains linear
 /// and each channel receives the same multiplier.
-pub(crate) fn apply_gradients(scan: &mut Rgb32FImage, gradients: &[Gradient]) -> Result<()> {
+pub(crate) fn apply_gradients(image: &mut Rgb32FImage, gradients: &[Gradient]) -> Result<()> {
     if gradients.is_empty() {
         return Ok(());
     }
-    let (width, height) = scan.dimensions();
+    let (width, height) = image.dimensions();
     ensure!(
         width > 0 && height > 0,
         "Invalid image dimensions for gradients"
@@ -149,7 +149,8 @@ pub(crate) fn apply_gradients(scan: &mut Rgb32FImage, gradients: &[Gradient]) ->
         })
         .collect::<Result<Vec<_>>>()?;
 
-    scan.as_mut()
+    image
+        .as_mut()
         .par_chunks_exact_mut(3)
         .enumerate()
         .for_each(|(index, pixel)| {
@@ -159,7 +160,7 @@ pub(crate) fn apply_gradients(scan: &mut Rgb32FImage, gradients: &[Gradient]) ->
                 .iter()
                 .map(|gradient| gradient.exposure_stops * gradient.weight(x, y))
                 .sum();
-            // Valid scanner samples are in [0, 1]. Bound the exponent to
+            // Valid DNG samples are in [0, 1]. Bound the exponent to
             // prevent overflow if several very large positive edits overlap.
             let multiplier = stops.min(1023.0).exp2();
             for channel in pixel {
@@ -193,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn linear_masks_project_in_physical_scanner_space() {
+    fn linear_masks_project_in_physical_image_space() {
         let gradient = prepare(
             GradientMask::Linear {
                 zero: [0.0, 0.0],
@@ -224,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn radial_masks_feather_and_invert_on_rectangular_scans() {
+    fn radial_masks_feather_and_invert_on_rectangular_images() {
         for inside in [true, false] {
             let gradient = prepare(
                 GradientMask::Radial {
@@ -263,7 +264,7 @@ mod tests {
 
     #[test]
     fn overlapping_exposure_stops_are_combined_at_pixel_centers() {
-        let mut scan = Rgb32FImage::from_pixel(3, 1, Rgb([0.0, 0.25, 0.75]));
+        let mut image = Rgb32FImage::from_pixel(3, 1, Rgb([0.0, 0.25, 0.75]));
         let mask = GradientMask::Linear {
             zero: [1.0 / 6.0, 0.0],
             full: [5.0 / 6.0, 0.0],
@@ -272,9 +273,9 @@ mod tests {
             mask,
             exposure_stops: 1.0,
         };
-        apply_gradients(&mut scan, &[gradient.clone(), gradient]).unwrap();
-        assert_eq!(*scan.get_pixel(0, 0), Rgb([0.0, 0.25, 0.75]));
-        assert_eq!(*scan.get_pixel(1, 0), Rgb([0.0, 0.5, 1.0]));
-        assert_eq!(*scan.get_pixel(2, 0), Rgb([0.0, 1.0, 1.0]));
+        apply_gradients(&mut image, &[gradient.clone(), gradient]).unwrap();
+        assert_eq!(*image.get_pixel(0, 0), Rgb([0.0, 0.25, 0.75]));
+        assert_eq!(*image.get_pixel(1, 0), Rgb([0.0, 0.5, 1.0]));
+        assert_eq!(*image.get_pixel(2, 0), Rgb([0.0, 1.0, 1.0]));
     }
 }

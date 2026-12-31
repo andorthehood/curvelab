@@ -118,8 +118,8 @@ fn parse_correction(correction: Node<'_, '_>) -> Result<Option<Gradient>> {
     let amount = required_number(correction, "CorrectionAmount")?;
     ensure!(amount >= 0.0, "Invalid Lightroom correction amount");
     require_exposure_only(correction)?;
-    // Both scanner references match Lightroom's LocalExposure2012 values at
-    // four scanner exposure stops per unit. Store the converted value in EV.
+    // Both reference scans match Lightroom's LocalExposure2012 values at
+    // four exposure stops per unit. Store the converted value in EV.
     let exposure_stops =
         4.0 * required_number(correction, "LocalExposure2012")? * amount * mask_value;
     let inverted = boolean(mask, "MaskInverted", false)?;

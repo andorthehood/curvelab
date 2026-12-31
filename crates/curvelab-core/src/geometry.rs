@@ -1,4 +1,4 @@
-//! Rotate and crop scanner pixels in the expanded, rotated image canvas.
+//! Rotate and crop DNG pixels in the expanded, rotated image canvas.
 
 use anyhow::{Context, Result, ensure};
 use image::{Rgb32FImage, RgbImage};
@@ -75,9 +75,9 @@ pub(crate) fn rotation_canvas(
 }
 
 /// Rotate and crop at native scale. Exact, pixel-aligned quadrants need no interpolation.
-pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Result<Rgb32FImage> {
+pub fn apply_geometry(image: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Result<Rgb32FImage> {
     validate_geometry(rotation, crop)?;
-    let (width, height) = scan.dimensions();
+    let (width, height) = image.dimensions();
     let (mut matrix, [canvas_width, canvas_height]) = rotation_canvas(width, height, rotation)?;
     let [left, top, right, bottom] = [
         crop[0] * f64::from(canvas_width),
@@ -92,7 +92,7 @@ pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Resul
         "Crop is smaller than one pixel"
     );
 
-    // Allow slight edge rounding, but exclude crops that extend beyond the scan.
+    // Allow slight edge rounding, but exclude crops that extend beyond the image.
     for x in [left, left + f64::from(out_width)] {
         for y in [top, top + f64::from(out_height)] {
             let dx = x - matrix[0][2];
@@ -102,7 +102,7 @@ pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Resul
             ensure!(
                 (-2.0..=f64::from(width) + 2.0).contains(&original_x)
                     && (-2.0..=f64::from(height) + 2.0).contains(&original_y),
-                "Crop extends outside the rotated scan"
+                "Crop extends outside the rotated image"
             );
         }
     }
@@ -116,10 +116,10 @@ pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Resul
         if quadrant == 0 {
             // Copy complete rows when the crop has no rotation.
             if left == 0.0 && top == 0.0 && out_width == width && out_height == height {
-                return Ok(scan);
+                return Ok(image);
             }
             return Ok(image::imageops::crop_imm(
-                &scan,
+                &image,
                 left as u32,
                 top as u32,
                 out_width,
@@ -134,7 +134,7 @@ pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Resul
                 2 => (width - 1 - x, height - 1 - y),
                 _ => (y, height - 1 - x),
             };
-            *scan.get_pixel(source_x, source_y)
+            *image.get_pixel(source_x, source_y)
         }));
     }
 
@@ -143,7 +143,7 @@ pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Resul
     matrix[0][2] += 0.5 * (matrix[0][0] + matrix[0][1]) - (0.5 + left);
     matrix[1][2] += 0.5 * (matrix[1][0] + matrix[1][1]) - (0.5 + top);
 
-    let scalar_input = Mat::from_slice(scan.as_raw())?;
+    let scalar_input = Mat::from_slice(image.as_raw())?;
     let input = scalar_input.reshape(3, height.try_into()?)?;
     let affine = Mat::from_slice_2d(&matrix)?;
     let mut output = Mat::default();
@@ -181,12 +181,12 @@ fn resize_rgb<T: DataType + Copy>(
     Ok(output.reshape(1, 0)?.data_typed::<T>()?.to_vec())
 }
 
-pub(crate) fn resize_scan(scan: &Rgb32FImage, width: u32, height: u32) -> Result<Rgb32FImage> {
-    if (width, height) == scan.dimensions() {
-        return Ok(scan.clone());
+pub(crate) fn resize_source(image: &Rgb32FImage, width: u32, height: u32) -> Result<Rgb32FImage> {
+    if (width, height) == image.dimensions() {
+        return Ok(image.clone());
     }
-    let samples = resize_rgb(scan.as_raw(), scan.height(), width, height)?;
-    Rgb32FImage::from_raw(width, height, samples).context("Invalid resized scan dimensions")
+    let samples = resize_rgb(image.as_raw(), image.height(), width, height)?;
+    Rgb32FImage::from_raw(width, height, samples).context("Invalid resized image dimensions")
 }
 
 pub(crate) fn resize_reference(reference: &RgbImage, width: u32, height: u32) -> Result<RgbImage> {
@@ -199,16 +199,16 @@ pub(crate) fn resize_reference(reference: &RgbImage, width: u32, height: u32) ->
 
 /// Resample corresponding images to a common moderate resolution.
 pub fn resize_pair(
-    scan: &Rgb32FImage,
+    image: &Rgb32FImage,
     reference: &RgbImage,
     max_edge: u32,
 ) -> Result<(Rgb32FImage, RgbImage)> {
-    let source_edge = scan.width().max(scan.height());
+    let source_edge = image.width().max(image.height());
     let reference_edge = reference.width().max(reference.height());
     ensure!(
         [
-            scan.width(),
-            scan.height(),
+            image.width(),
+            image.height(),
             reference.width(),
             reference.height(),
             max_edge
@@ -219,12 +219,14 @@ pub fn resize_pair(
     );
     let edge = max_edge.min(source_edge).min(reference_edge);
     let scale = f64::from(edge) / f64::from(source_edge);
-    let width = (f64::from(scan.width()) * scale).round_ties_even().max(1.0) as u32;
-    let height = (f64::from(scan.height()) * scale)
+    let width = (f64::from(image.width()) * scale)
+        .round_ties_even()
+        .max(1.0) as u32;
+    let height = (f64::from(image.height()) * scale)
         .round_ties_even()
         .max(1.0) as u32;
     Ok((
-        resize_scan(scan, width, height)?,
+        resize_source(image, width, height)?,
         resize_reference(reference, width, height)?,
     ))
 }
@@ -236,29 +238,29 @@ mod tests {
 
     #[test]
     fn identity_geometry_reuses_the_input_allocation_after_validation() {
-        let scan = Rgb32FImage::new(4, 3);
-        let pixels = scan.as_raw().as_ptr();
-        let full = apply_geometry(scan, 0.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
+        let image = Rgb32FImage::new(4, 3);
+        let pixels = image.as_raw().as_ptr();
+        let full = apply_geometry(image, 0.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
         assert_eq!(pixels, full.as_raw().as_ptr());
         assert!(apply_geometry(full, f64::NAN, [0.0, 0.0, 1.0, 1.0]).is_err());
     }
 
     #[test]
     fn right_angle_rotations_and_crops_keep_original_pixels() {
-        let scan = Rgb32FImage::from_fn(4, 3, |x, y| Rgb([x as f32, y as f32, 0.0]));
-        let ccw = apply_geometry(scan.clone(), 90.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
+        let image = Rgb32FImage::from_fn(4, 3, |x, y| Rgb([x as f32, y as f32, 0.0]));
+        let ccw = apply_geometry(image.clone(), 90.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
         assert_eq!(ccw.dimensions(), (3, 4));
         assert_eq!(ccw.get_pixel(0, 0).0, [3.0, 0.0, 0.0]);
         assert_eq!(ccw.get_pixel(2, 3).0, [0.0, 2.0, 0.0]);
-        let crop = apply_geometry(scan, -90.0, [0.0, 0.25, 1.0, 0.75]).unwrap();
+        let crop = apply_geometry(image, -90.0, [0.0, 0.25, 1.0, 0.75]).unwrap();
         assert_eq!(crop.dimensions(), (3, 2));
         assert_eq!(crop.get_pixel(2, 1).0, [2.0, 0.0, 0.0]);
     }
 
     #[test]
     fn fractional_crop_interpolates_in_pixel_center_coordinates() {
-        let scan = Rgb32FImage::from_fn(4, 3, |x, y| Rgb([x as f32, y as f32, 0.0]));
-        let crop = apply_geometry(scan, 0.0, [0.125, 0.0, 0.875, 1.0]).unwrap();
+        let image = Rgb32FImage::from_fn(4, 3, |x, y| Rgb([x as f32, y as f32, 0.0]));
+        let crop = apply_geometry(image, 0.0, [0.125, 0.0, 0.875, 1.0]).unwrap();
         assert_eq!(crop.dimensions(), (3, 3));
         for (x, y, pixel) in crop.enumerate_pixels() {
             assert_eq!(pixel.0, [x as f32 + 0.5, y as f32, 0.0]);

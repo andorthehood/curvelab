@@ -6,9 +6,9 @@ use std::{
 
 use curvelab_core::{
     color::{ColorTransform, WorkingColorSpace},
+    dng::load_dng,
     embedded::write_settings,
     jpeg::save_jpeg,
-    scan::load_dng,
     settings::{
         CurveSet, Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot,
         SETTINGS_VERSION, Settings,

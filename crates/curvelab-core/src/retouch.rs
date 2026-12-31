@@ -14,8 +14,8 @@ use crate::{
 
 /// Sample within the image edges, interpolating between pixel centers.
 /// A donor outside the image leaves the corresponding destination untouched.
-fn sample(scan: &Rgb32FImage, x: f64, y: f64) -> Option<[f64; 3]> {
-    let (width, height) = scan.dimensions();
+fn sample(image: &Rgb32FImage, x: f64, y: f64) -> Option<[f64; 3]> {
+    let (width, height) = image.dimensions();
     if x < 0.0 || x >= f64::from(width) || y < 0.0 || y >= f64::from(height) {
         return None;
     }
@@ -25,10 +25,10 @@ fn sample(scan: &Rgb32FImage, x: f64, y: f64) -> Option<[f64; 3]> {
     let (x0, y0) = (x.floor() as u32, y.floor() as u32);
     let (x1, y1) = ((x0 + 1).min(width - 1), (y0 + 1).min(height - 1));
     let (tx, ty) = (x.fract(), y.fract());
-    let top_left = scan.get_pixel(x0, y0);
-    let top_right = scan.get_pixel(x1, y0);
-    let bottom_left = scan.get_pixel(x0, y1);
-    let bottom_right = scan.get_pixel(x1, y1);
+    let top_left = image.get_pixel(x0, y0);
+    let top_right = image.get_pixel(x1, y0);
+    let bottom_left = image.get_pixel(x0, y1);
+    let bottom_right = image.get_pixel(x1, y1);
 
     Some(std::array::from_fn(|channel| {
         let top = f64::from(top_left[channel]) * (1.0 - tx) + f64::from(top_right[channel]) * tx;
@@ -51,7 +51,7 @@ fn mask_weight(distance: f64, feather: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Clip ellipse bounds to the scanner canvas, including pixel centers at the rim.
+/// Clip ellipse bounds to the image canvas, including pixel centers at the rim.
 fn bounds(center: [f64; 2], radii: [f64; 2], width: u32, height: u32) -> [u32; 4] {
     let [cx, cy] = center;
     let [rx, ry] = radii;
@@ -64,7 +64,7 @@ fn bounds(center: [f64; 2], radii: [f64; 2], width: u32, height: u32) -> [u32; 4
     ]
 }
 
-/// A normalized retouch mask expressed in scanner pixel coordinates.
+/// A normalized retouch mask expressed in image pixel coordinates.
 pub(crate) struct RasterMask {
     centers: Vec<[f64; 2]>,
     radii: [f64; 2],
@@ -116,11 +116,11 @@ impl RasterMask {
     }
 }
 
-fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode) -> Result<()> {
+fn apply_spot(image: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode) -> Result<()> {
     if operation.opacity == 0.0 {
         return Ok(());
     }
-    let (width, height) = scan.dimensions();
+    let (width, height) = image.dimensions();
     let mask = RasterMask::new(&operation.mask, width, height);
     // A brush's first dab corresponds to its donor anchor; every dab in the
     // stroke uses the same translation.
@@ -164,14 +164,14 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode
     // the completed patch.
     let patch = match mode {
         RetouchMode::Clone => Rgb32FImage::from_fn(patch_width, patch_height, |x, y| {
-            let original = *scan.get_pixel(x + left, y + top);
+            let original = *image.get_pixel(x + left, y + top);
             let weight = alpha[index(x, y)];
             if weight == 0.0 {
                 return original;
             }
             let px = f64::from(x + left) + 0.5;
             let py = f64::from(y + top) + 0.5;
-            let Some(donor) = sample(scan, px + dx, py + dy) else {
+            let Some(donor) = sample(image, px + dx, py + dy) else {
                 return original;
             };
             Rgb(std::array::from_fn(|channel| {
@@ -180,13 +180,13 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode
         }),
         RetouchMode::Heal => {
             let original =
-                imageops::crop_imm(scan, left, top, patch_width, patch_height).to_image();
+                imageops::crop_imm(image, left, top, patch_width, patch_height).to_image();
             let mut donors = Vec::with_capacity(alpha.len());
             for y in 0..patch_height {
                 for x in 0..patch_width {
                     let px = f64::from(x + left) + 0.5;
                     let py = f64::from(y + top) + 0.5;
-                    let donor = sample(scan, px + dx, py + dy);
+                    let donor = sample(image, px + dx, py + dy);
                     if donor.is_none() {
                         alpha[index(x, y)] = 0.0;
                     }
@@ -196,13 +196,13 @@ fn apply_spot(scan: &mut Rgb32FImage, operation: &RetouchSpot, mode: RetouchMode
             heal_patch(&original, &donors, &alpha)?
         }
     };
-    imageops::replace(scan, &patch, i64::from(left), i64::from(top));
+    imageops::replace(image, &patch, i64::from(left), i64::from(top));
     Ok(())
 }
 
-/// Apply retouch operations in list order to the original scanner canvas.
+/// Apply retouch operations in list order to the original image canvas.
 pub(crate) fn apply_retouches(
-    scan: &mut Rgb32FImage,
+    image: &mut Rgb32FImage,
     operations: &[RetouchOperation],
     source_dng: Option<&Path>,
 ) -> Result<()> {
@@ -217,24 +217,26 @@ pub(crate) fn apply_retouches(
         );
     }
     ensure!(
-        scan.width() > 0 && scan.height() > 0,
+        image.width() > 0 && image.height() > 0,
         "Invalid input image dimensions"
     );
     let mut reader = None;
     for (index, operation) in operations.iter().enumerate() {
         match operation {
-            RetouchOperation::Clone(spot) => apply_spot(scan, spot, RetouchMode::Clone),
-            RetouchOperation::Heal(spot) => apply_spot(scan, spot, RetouchMode::Heal),
+            RetouchOperation::Clone(spot) => apply_spot(image, spot, RetouchMode::Clone),
+            RetouchOperation::Heal(spot) => apply_spot(image, spot, RetouchMode::Heal),
             RetouchOperation::Patch(patch) => {
                 let reader = match &mut reader {
                     Some(reader) => reader,
                     None => {
                         let path =
                             source_dng.context("Saved patch retouch requires the source DNG")?;
-                        reader.insert(BigTableReader::open(path)?)
+                        reader.insert(BigTableReader::open(path).with_context(|| {
+                            format!("Failed to apply retouch operation {}", index + 1)
+                        })?)
                     }
                 };
-                apply_saved_patch(scan, reader, patch)
+                apply_saved_patch(image, reader, patch)
             }
         }
         .with_context(|| format!("Failed to apply retouch operation {}", index + 1))?;
@@ -255,12 +257,12 @@ mod tests {
     }
 
     fn spot(
-        scan: &Rgb32FImage,
+        image: &Rgb32FImage,
         source: [f64; 2],
         destination: [f64; 2],
         radius: f64,
     ) -> RetouchSpot {
-        let (w, h) = scan.dimensions();
+        let (w, h) = image.dimensions();
         RetouchSpot {
             source: center(source[0], source[1], w, h),
             mask: RetouchMask::Ellipse {
@@ -273,47 +275,47 @@ mod tests {
     }
 
     #[test]
-    fn circle_radius_uses_long_edge_on_wide_scans() {
-        let mut scan = gradient(12, 8);
-        let original = scan.clone();
-        let clone = spot(&scan, [2.0, 3.0], [8.0, 3.0], 2.4);
-        apply_retouches(&mut scan, &[RetouchOperation::Clone(clone)], None).unwrap();
-        assert_eq!(scan.get_pixel(8, 3), original.get_pixel(2, 3));
-        assert_eq!(scan.get_pixel(8, 5), original.get_pixel(2, 5));
-        assert_eq!(scan.get_pixel(8, 6), original.get_pixel(8, 6));
+    fn circle_radius_uses_long_edge_on_wide_images() {
+        let mut image = gradient(12, 8);
+        let original = image.clone();
+        let clone = spot(&image, [2.0, 3.0], [8.0, 3.0], 2.4);
+        apply_retouches(&mut image, &[RetouchOperation::Clone(clone)], None).unwrap();
+        assert_eq!(image.get_pixel(8, 3), original.get_pixel(2, 3));
+        assert_eq!(image.get_pixel(8, 5), original.get_pixel(2, 5));
+        assert_eq!(image.get_pixel(8, 6), original.get_pixel(8, 6));
     }
 
     #[test]
     fn fractional_donor_is_interpolated_before_opacity_blending() {
-        let mut scan = gradient(10, 4);
-        let mut clone = spot(&scan, [1.5, 2.0], [6.0, 2.0], 2.0);
+        let mut image = gradient(10, 4);
+        let mut clone = spot(&image, [1.5, 2.0], [6.0, 2.0], 2.0);
         clone.opacity = 0.5;
-        apply_retouches(&mut scan, &[RetouchOperation::Clone(clone)], None).unwrap();
-        assert!((scan.get_pixel(6, 2)[0] - 0.375).abs() < 1e-6);
+        apply_retouches(&mut image, &[RetouchOperation::Clone(clone)], None).unwrap();
+        assert!((image.get_pixel(6, 2)[0] - 0.375).abs() < 1e-6);
     }
 
     #[test]
     fn feather_softens_only_the_outer_fraction_of_the_spot() {
-        let mut scan = gradient(16, 8);
-        let original = scan.clone();
-        let mut clone = spot(&scan, [4.0, 4.0], [10.0, 4.0], 4.0);
+        let mut image = gradient(16, 8);
+        let original = image.clone();
+        let mut clone = spot(&image, [4.0, 4.0], [10.0, 4.0], 4.0);
         clone.feather = 0.5;
         clone.opacity = 0.5;
-        apply_retouches(&mut scan, &[RetouchOperation::Clone(clone)], None).unwrap();
+        apply_retouches(&mut image, &[RetouchOperation::Clone(clone)], None).unwrap();
         let center_expected = (10.0 * 0.5 + 4.0 * 0.5) / 16.0;
         let rim_expected = (13.0 * 0.75 + 7.0 * 0.25) / 16.0;
-        assert!((scan.get_pixel(10, 4)[0] - center_expected).abs() < 1e-6);
-        assert!((scan.get_pixel(13, 4)[0] - rim_expected).abs() < 1e-6);
-        assert_eq!(scan.get_pixel(14, 4), original.get_pixel(14, 4));
+        assert!((image.get_pixel(10, 4)[0] - center_expected).abs() < 1e-6);
+        assert!((image.get_pixel(13, 4)[0] - rim_expected).abs() < 1e-6);
+        assert_eq!(image.get_pixel(14, 4), original.get_pixel(14, 4));
     }
 
     #[test]
     fn overlapping_spot_uses_snapshot_then_later_spots_see_updates() {
-        let mut scan = gradient(8, 1);
-        let first = spot(&scan, [2.0, 0.0], [3.0, 0.0], 2.0);
-        let second = spot(&scan, [3.0, 0.0], [6.0, 0.0], 0.4);
+        let mut image = gradient(8, 1);
+        let first = spot(&image, [2.0, 0.0], [3.0, 0.0], 2.0);
+        let second = spot(&image, [3.0, 0.0], [6.0, 0.0], 0.4);
         apply_retouches(
-            &mut scan,
+            &mut image,
             &[
                 RetouchOperation::Clone(first),
                 RetouchOperation::Clone(second),
@@ -323,26 +325,26 @@ mod tests {
         .unwrap();
         let expected = [0, 0, 1, 2, 3, 4, 2, 7];
         for (x, expected) in expected.into_iter().enumerate() {
-            assert_eq!(scan.get_pixel(x as u32, 0)[0], expected as f32 / 8.0);
+            assert_eq!(image.get_pixel(x as u32, 0)[0], expected as f32 / 8.0);
         }
     }
 
     #[test]
     fn clips_destination_and_skips_donors_outside_image() {
-        let mut scan = gradient(8, 4);
-        let original = scan.clone();
-        let clone = spot(&scan, [7.0, 0.0], [0.0, 0.0], 2.0);
-        apply_retouches(&mut scan, &[RetouchOperation::Clone(clone)], None).unwrap();
-        assert_eq!(scan.get_pixel(0, 0), original.get_pixel(7, 0));
-        assert_eq!(scan.get_pixel(1, 0), original.get_pixel(1, 0));
-        assert_eq!(scan.get_pixel(0, 1), original.get_pixel(7, 1));
+        let mut image = gradient(8, 4);
+        let original = image.clone();
+        let clone = spot(&image, [7.0, 0.0], [0.0, 0.0], 2.0);
+        apply_retouches(&mut image, &[RetouchOperation::Clone(clone)], None).unwrap();
+        assert_eq!(image.get_pixel(0, 0), original.get_pixel(7, 0));
+        assert_eq!(image.get_pixel(1, 0), original.get_pixel(1, 0));
+        assert_eq!(image.get_pixel(0, 1), original.get_pixel(7, 1));
     }
 
     #[test]
     fn invalid_spot_does_not_apply_earlier_operations() {
-        let mut scan = gradient(8, 4);
-        let original = scan.clone();
-        let valid = spot(&scan, [2.0, 2.0], [5.0, 2.0], 1.0);
+        let mut image = gradient(8, 4);
+        let original = image.clone();
+        let valid = spot(&image, [2.0, 2.0], [5.0, 2.0], 1.0);
         let mut invalid = valid.clone();
         let RetouchMask::Ellipse { radius, .. } = &mut invalid.mask else {
             unreachable!()
@@ -350,7 +352,7 @@ mod tests {
         radius[0] = 0.0;
         assert!(
             apply_retouches(
-                &mut scan,
+                &mut image,
                 &[
                     RetouchOperation::Clone(valid),
                     RetouchOperation::Clone(invalid)
@@ -359,13 +361,13 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(scan, original);
+        assert_eq!(image, original);
     }
 
     #[test]
     fn brush_uses_first_dab_as_anchor_and_unions_overlapping_dabs_once() {
-        let mut scan = gradient(12, 4);
-        let original = scan.clone();
+        let mut image = gradient(12, 4);
+        let original = image.clone();
         let stroke = RetouchSpot {
             source: center(1.0, 1.0, 12, 4),
             mask: RetouchMask::Brush {
@@ -375,15 +377,15 @@ mod tests {
             feather: 0.0,
             opacity: 0.5,
         };
-        apply_retouches(&mut scan, &[RetouchOperation::Clone(stroke)], None).unwrap();
+        apply_retouches(&mut image, &[RetouchOperation::Clone(stroke)], None).unwrap();
         // Both dabs cover (6, 1), but it should be blended only once.
-        assert!((scan.get_pixel(6, 1)[0] - 4.0 / 12.0).abs() < 1e-6);
-        assert!((scan.get_pixel(7, 1)[0] - 5.0 / 12.0).abs() < 1e-6);
-        assert_eq!(scan.get_pixel(9, 1), original.get_pixel(9, 1));
+        assert!((image.get_pixel(6, 1)[0] - 4.0 / 12.0).abs() < 1e-6);
+        assert!((image.get_pixel(7, 1)[0] - 5.0 / 12.0).abs() < 1e-6);
+        assert_eq!(image.get_pixel(9, 1), original.get_pixel(9, 1));
 
-        let later = spot(&scan, [6.0, 1.0], [10.0, 1.0], 0.4);
-        apply_retouches(&mut scan, &[RetouchOperation::Clone(later)], None).unwrap();
-        assert_eq!(scan.get_pixel(10, 1), scan.get_pixel(6, 1));
+        let later = spot(&image, [6.0, 1.0], [10.0, 1.0], 0.4);
+        apply_retouches(&mut image, &[RetouchOperation::Clone(later)], None).unwrap();
+        assert_eq!(image.get_pixel(10, 1), image.get_pixel(6, 1));
     }
 
     #[test]

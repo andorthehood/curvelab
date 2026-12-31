@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 
 #[derive(Args)]
 pub(super) struct OutputArgs {
-    /// JPEG output path (defaults to <scan>.matched.jpg).
+    /// JPEG output path (defaults to <dng-stem>.matched.jpg).
     #[arg(short, long)]
     pub(super) output: Option<PathBuf>,
     /// JPEG quality, 1–100.
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn output_cannot_overwrite_input_or_directory() {
         let directory = tempfile::tempdir().unwrap();
-        let input = directory.path().join("scan.dng");
+        let input = directory.path().join("input.dng");
         fs::write(&input, b"input").unwrap();
         assert!(check_output(&[&input], &input, true).is_err());
         assert!(check_output(&[&input], directory.path(), true).is_err());

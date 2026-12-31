@@ -1,5 +1,5 @@
 //! Decode saved retouch images from DNG BigTable data and composite
-//! them in the original scanner's linear RGB space.
+//! them in the original image’s linear RGB space.
 
 use std::io::Cursor;
 
@@ -13,7 +13,7 @@ use rawler::{
 use crate::{
     color::srgb_decode,
     retouch::RasterMask,
-    settings::{PatchTransferFunction, PatchMask, SavedPatch},
+    settings::{PatchMask, PatchTransferFunction, SavedPatch},
     tiff_image::{
         BITS, COMPRESSION, HEIGHT, LINEARIZATION, PHOTOMETRIC, PLANAR, ROWS_PER_STRIP,
         SAMPLE_FORMAT, SAMPLES, STRIP_BYTE_COUNTS, STRIP_OFFSETS, TILE_BYTE_COUNTS, TILE_HEIGHT,
@@ -218,22 +218,22 @@ pub(crate) fn validate_saved_patch(reader: &mut BigTableReader, patch: &SavedPat
     Ok(())
 }
 
-/// Blend saved replacement pixels into the current uncropped scanner
+/// Blend saved replacement pixels into the current uncropped imagener
 /// image. Later retouch operations can sample the completed result.
 pub(crate) fn apply_saved_patch(
-    scan: &mut Rgb32FImage,
+    image: &mut Rgb32FImage,
     reader: &mut BigTableReader,
     patch: &SavedPatch,
 ) -> Result<()> {
     let [_, _, right, bottom] = patch.target;
     ensure!(
-        right <= scan.width() && bottom <= scan.height(),
+        right <= image.width() && bottom <= image.height(),
         "Saved patch target extends beyond the input image"
     );
     let (rgb, mask) = load_patch(reader, patch)?;
     match &patch.mask {
         PatchMask::Embedded { .. } => blend_patch(
-            scan,
+            image,
             patch,
             &rgb,
             mask.context("Missing saved patch alpha mask")?
@@ -244,15 +244,15 @@ pub(crate) fn apply_saved_patch(
             // A non-generative Remove patch already includes its feathered
             // transition. The hard mask limits replacement to the brush or
             // ellipse support without applying the feather a second time.
-            let mask = RasterMask::new(geometry, scan.width(), scan.height());
-            blend_patch(scan, patch, &rgb, mask.weights(patch.target, 0.0, 1.0));
+            let mask = RasterMask::new(geometry, image.width(), image.height());
+            blend_patch(image, patch, &rgb, mask.weights(patch.target, 0.0, 1.0));
         }
     }
     Ok(())
 }
 
 fn blend_patch(
-    scan: &mut Rgb32FImage,
+    image: &mut Rgb32FImage,
     patch: &SavedPatch,
     rgb: &[u16],
     mask: impl IntoIterator<Item = f64>,
@@ -266,7 +266,7 @@ fn blend_patch(
         }
         let x = left + (index % width) as u32;
         let y = top + (index / width) as u32;
-        let pixel = scan.get_pixel_mut(x, y);
+        let pixel = image.get_pixel_mut(x, y);
         for channel in 0..3 {
             let value = f64::from(encoded[channel]) / 65535.0;
             let linear = match patch.transfer_function {
@@ -345,18 +345,21 @@ fn fixture_with_image_data(
             },
         },
     };
-    let scan_data = [0u8; 4 * 3 * 2];
-    let scan_offset = writer.write_data(&scan_data).unwrap();
+    let image_data = [0u8; 4 * 3 * 2];
+    let image_offset = writer.write_data(&image_data).unwrap();
     let mut ifd = writer.new_directory();
     ifd.add_value(WIDTH, Value::Long(vec![4]));
     ifd.add_value(HEIGHT, Value::Long(vec![1]));
     ifd.add_value(BITS, Value::Short(vec![16; 3]));
     ifd.add_value(COMPRESSION, Value::Short(vec![1]));
     ifd.add_value(PHOTOMETRIC, Value::Short(vec![2]));
-    ifd.add_value(STRIP_OFFSETS, Value::Long(vec![scan_offset]));
+    ifd.add_value(STRIP_OFFSETS, Value::Long(vec![image_offset]));
     ifd.add_value(SAMPLES, Value::Short(vec![3]));
     ifd.add_value(ROWS_PER_STRIP, Value::Long(vec![1]));
-    ifd.add_value(STRIP_BYTE_COUNTS, Value::Long(vec![scan_data.len() as u32]));
+    ifd.add_value(
+        STRIP_BYTE_COUNTS,
+        Value::Long(vec![image_data.len() as u32]),
+    );
     ifd.add_value(PLANAR, Value::Short(vec![1]));
     ifd.add_value(52540u16, Value::Byte(digests));
     ifd.add_value(52541u16, Value::Long(offsets));
@@ -404,29 +407,29 @@ mod tests {
             .unwrap();
         second.patch_digest = "56".repeat(16);
         merge_bigtable_blocks(file.path(), &[(second.patch_digest.clone(), payload)]).unwrap();
-        let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        let mut image = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
         let operations = [
             RetouchOperation::Patch(first),
             RetouchOperation::Patch(second),
         ];
-        apply_retouches(&mut scan, &operations, Some(file.path())).unwrap();
-        assert_eq!(*scan.get_pixel(2, 0), Rgb([0.0; 3]));
+        apply_retouches(&mut image, &operations, Some(file.path())).unwrap();
+        assert_eq!(*image.get_pixel(2, 0), Rgb([0.0; 3]));
     }
 
     #[test]
     fn original_bigtable_images_are_used_to_blend_only_the_patch_target() {
         let (file, patch) = fixture();
-        let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        let mut image = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
         validate_saved_patch(&mut BigTableReader::open(file.path()).unwrap(), &patch).unwrap();
         apply_saved_patch(
-            &mut scan,
+            &mut image,
             &mut BigTableReader::open(file.path()).unwrap(),
             &patch,
         )
         .unwrap();
-        assert_eq!(*scan.get_pixel(2, 0), Rgb([1.0; 3]));
+        assert_eq!(*image.get_pixel(2, 0), Rgb([1.0; 3]));
         for x in [0, 1, 3] {
-            assert_eq!(*scan.get_pixel(x, 0), Rgb([0.25; 3]));
+            assert_eq!(*image.get_pixel(x, 0), Rgb([0.25; 3]));
         }
     }
 
@@ -435,9 +438,9 @@ mod tests {
         let (file, mut patch) = fixture_with_samples([32768, 16384, 65535], Some(128));
         patch.opacity = 0.5;
         patch.linear_rgb_ranges = [[0.2, 0.7], [0.1, 0.5], [0.0, 0.8]];
-        let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        let mut image = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
         apply_saved_patch(
-            &mut scan,
+            &mut image,
             &mut BigTableReader::open(file.path()).unwrap(),
             &patch,
         )
@@ -448,7 +451,7 @@ mod tests {
             0.1 + 0.4 * srgb_decode(16384.0 / 65535.0),
             0.8,
         ];
-        for (actual, expected) in scan.get_pixel(2, 0).0.into_iter().zip(expected) {
+        for (actual, expected) in image.get_pixel(2, 0).0.into_iter().zip(expected) {
             assert!((f64::from(actual) - (0.25 * (1.0 - alpha) + expected * alpha)).abs() < 1e-6);
         }
     }
@@ -495,16 +498,16 @@ mod tests {
                     .1
                     .is_none()
             );
-            let mut scan = original.clone();
+            let mut image = original.clone();
             apply_saved_patch(
-                &mut scan,
+                &mut image,
                 &mut BigTableReader::open(file.path()).unwrap(),
                 &patch,
             )
             .unwrap();
-            assert_eq!(*scan.get_pixel(2, 0), Rgb([0.625; 3]));
+            assert_eq!(*image.get_pixel(2, 0), Rgb([0.625; 3]));
             for x in [0, 1, 3] {
-                assert_eq!(scan.get_pixel(x, 0), original.get_pixel(x, 0));
+                assert_eq!(image.get_pixel(x, 0), original.get_pixel(x, 0));
             }
         }
 
@@ -514,14 +517,14 @@ mod tests {
                 radius: [0.1; 2],
             },
         };
-        let mut scan = original.clone();
+        let mut image = original.clone();
         apply_saved_patch(
-            &mut scan,
+            &mut image,
             &mut BigTableReader::open(file.path()).unwrap(),
             &patch,
         )
         .unwrap();
-        assert_eq!(scan, original);
+        assert_eq!(image, original);
     }
 
     #[test]
@@ -548,16 +551,16 @@ mod tests {
                 ..patch.clone()
             },
         ] {
-            let mut scan = original.clone();
+            let mut image = original.clone();
             assert!(
                 apply_saved_patch(
-                    &mut scan,
+                    &mut image,
                     &mut BigTableReader::open(file.path()).unwrap(),
                     &invalid
                 )
                 .is_err()
             );
-            assert_eq!(scan, original);
+            assert_eq!(image, original);
         }
     }
 }

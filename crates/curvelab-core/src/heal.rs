@@ -1,4 +1,4 @@
-//! Heal a scanner patch by transferring donor texture and matching target tone.
+//! Heal a patch by transferring donor texture and matching target tone.
 
 use anyhow::{Result, ensure};
 use image::Rgb32FImage;

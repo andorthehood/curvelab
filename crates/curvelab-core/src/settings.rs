@@ -58,8 +58,8 @@ pub(crate) enum RetouchMode {
     Heal,
 }
 
-/// Destination geometry in the uncropped, stored scanner pixel space.
-/// Radii are measured relative to the longest scanner image edge.
+/// Destination geometry in the uncropped, stored image pixel space.
+/// Radii are measured relative to the longest image edge.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RetouchMask {
@@ -101,7 +101,7 @@ pub enum PatchTransferFunction {
 pub enum PatchMask {
     /// An alpha image already stored in the DNG BigTable.
     Embedded { digest: String },
-    /// The original Remove tool selection in uncropped scanner coordinates.
+    /// The original Remove tool selection in uncropped image coordinates.
     /// Edge feathering is already part of the stored replacement pixels.
     Geometry { geometry: RetouchMask },
 }
@@ -112,10 +112,10 @@ pub enum PatchMask {
 pub struct SavedPatch {
     pub patch_digest: String,
     pub mask: PatchMask,
-    /// Left, top, right, bottom in uncropped scanner pixel coordinates.
+    /// Left, top, right, bottom in uncropped image pixel coordinates.
     /// Right and bottom are exclusive.
     pub target: [u32; 4],
-    /// Linear scanner RGB range [minimum, maximum] for each decoded channel.
+    /// Linear source RGB range [minimum, maximum] for each decoded channel.
     pub linear_rgb_ranges: [[f64; 2]; 3],
     pub transfer_function: PatchTransferFunction,
     pub opacity: f64,
@@ -234,7 +234,7 @@ impl RetouchSpot {
     }
 }
 
-/// A spatial exposure adjustment in the uncropped scanner pixel space.
+/// A spatial exposure adjustment in the uncropped image pixel space.
 /// Coordinates are relative to the image width and height and may extend
 /// beyond the canvas.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_scanner_pixels_without_development_metadata() {
+    fn decodes_dng_pixels_without_development_metadata() {
         let samples = [0u16, 3000, 65535, 32768, 42000, 100];
         let image = decode_fixture(&samples, 3, LINEAR_RAW);
         assert_eq!(image.dimensions(), (2, 1));
@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_monochrome_scans_without_development_metadata() {
+    fn decodes_monochrome_dngs_without_development_metadata() {
         let samples = [0u16, 12345, 65535];
         for photometric in [LINEAR_RAW, BLACK_IS_ZERO] {
             let image = decode_fixture(&samples, 1, photometric);

@@ -3,7 +3,7 @@ name = "curvelab-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Fit editable tone curves and render linear DNG scans"
+description = "Fit editable tone curves and render linear DNGs"
 license.workspace = true
 
 [dependencies]

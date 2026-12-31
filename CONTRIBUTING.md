@@ -39,7 +39,7 @@ The [`curvelab-core` library](crates/curvelab-core/) implements the processing p
 - [`settings.rs`](crates/curvelab-core/src/settings.rs) defines the embedded settings format and its validation.
 - [`renderer.rs`](crates/curvelab-core/src/renderer.rs) coordinates retouching, gradients, geometry, and tone curves.
 - [`lightroom.rs`](crates/curvelab-core/src/lightroom.rs) and [`lightroom/`](crates/curvelab-core/src/lightroom/) import Lightroom metadata.
-- [`scan.rs`](crates/curvelab-core/src/scan.rs), [`saved_patch.rs`](crates/curvelab-core/src/saved_patch.rs), [`tiff_xmp.rs`](crates/curvelab-core/src/tiff_xmp.rs), and [`embedded.rs`](crates/curvelab-core/src/embedded.rs) handle DNG image data, embedded patches, and settings storage.
+- [`dng.rs`](crates/curvelab-core/src/dng.rs), [`saved_patch.rs`](crates/curvelab-core/src/saved_patch.rs), [`tiff_xmp.rs`](crates/curvelab-core/src/tiff_xmp.rs), and [`embedded.rs`](crates/curvelab-core/src/embedded.rs) handle DNG image data, embedded patches, and settings storage.
 
 The [README](README.md) describes the processing pipeline and the editable JSON format.
 

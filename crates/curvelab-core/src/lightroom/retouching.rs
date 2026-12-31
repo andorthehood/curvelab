@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::Node;
 
 use crate::{
+    dng::decoded_dimensions_from,
     embedded::update_settings_from_xmp,
     saved_patch::validate_saved_patch,
-    scan::decoded_dimensions_from,
     settings::{
         PatchMask, PatchTransferFunction, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot,
         SavedPatch,
@@ -195,7 +195,7 @@ fn parse_retouch_area(area: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchOp
         "Mask/Paint" => parse_brush(mask, Some(feather))?,
         what => anyhow::bail!("Unsupported Lightroom retouch mask {what}"),
     };
-    // Lightroom stores these positions on the uncropped, unrotated scanner
+    // Lightroom stores these positions on the uncropped, unrotated imagener
     // canvas, even when EXIF orientation is set. A brush's source anchor
     // corresponds to its first dab.
     let spot = RetouchSpot {
@@ -286,8 +286,8 @@ fn parse_saved_patch(area: Node<'_, '_>) -> Result<(SavedPatch, [u32; 2])> {
         transfer_function,
         opacity: required_number(area, "Opacity")?,
     };
-    // Bounds are in the uncropped scanner pixel space. The binary loader
-    // also checks these bounds against the decoded scan and table dimensions.
+    // Bounds are in the uncropped image pixel space. The binary loader
+    // also checks these bounds against the decoded image and table dimensions.
     let canvas = [
         patch_coordinate(area, "pm_whole_image_right")?,
         patch_coordinate(area, "pm_whole_image_bottom")?,
