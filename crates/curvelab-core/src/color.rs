@@ -198,7 +198,7 @@ pub(crate) fn srgb_decode(component: f64) -> f64 {
     }
 }
 
-fn srgb_encode(value: f64) -> f64 {
+pub(crate) fn srgb_encode(value: f64) -> f64 {
     let encoded = if value <= 0.0031308 {
         12.92 * value
     } else {

@@ -149,6 +149,29 @@ The fitter aligns the images automatically, checking both contrast polarities an
 
 `--trim` excludes a fraction from each edge of both aligned images during fitting. The saved geometry determines the actual output crop.
 
+### Fit and render diagnostics
+
+Use `--debug-dir` to save a JSON report and diagnostic images alongside the usual output.
+
+```sh
+curvelab fit input.dng reference.jpg --debug-dir debug/input-fit
+curvelab render input.dng --debug-dir debug/input-render --output rendered.jpg
+```
+
+Choose a new directory for each run. CurveLab creates missing parents and refuses to reuse an existing directory, even with `--force`. If processing fails after the directory is created, `report.json` records the error and the measurements collected so far.
+
+Both reports include input and output dimensions in pixels, rotation in degrees, normalized crop, the working space and input matrix, and counts of retouches and gradients. The `endpoints` arrays count red, green and blue samples at 0 and 255 in the final 8-bit sRGB image before JPEG compression. `timings_ms` gives elapsed milliseconds for the processing stages, including curves and color conversion together and JPEG encoding. The total includes preparing previews and publishing the normal outputs.
+
+For a fit, inspect these sections in `report.json`.
+
+- `alignment` records both contrast polarities, their correspondences and inliers, median inlier residuals in reference pixels, and any rejection messages. Check `selected_polarity` and the estimated geometry first if edges appear misaligned.
+- `fitting` records the optimizer dimensions, pair count, trim, downsampling, initial curve directions and anchor candidates. The candidate limit is a ceiling per channel, with zero for dense curves. The actual counts appear under `anchors`. Lower scores indicate a better fit under the robust OKLab loss. The maximum differences from the baseline and six-point previews use 8-bit RGB levels. A null difference indicates that the check did not run.
+- `matrix` reports the curve-only baseline, the evaluated matrices and curves, the selection reason and the final metrics. The joint optimizer score uses OKLab coordinates scaled by 100, with color balance and regularization. The preview metrics use mean absolute RGB error in 0–255 levels and mean Euclidean distance in unscaled OKLab. A monochrome fit reports a skipped matrix stage. The zero-based `preview_candidate` identifies the candidate in `matrix-candidate.jpg`.
+
+The fit writes `aligned-source.jpg`, `reference.jpg`, `curve-only.jpg`, `final.jpg` and, when available, `matrix-candidate.jpg`. The source preview applies the sRGB transfer function directly to the aligned linear samples. The other previews show the reference and the rendered results. `difference.png` shows the absolute per-channel difference between the uncompressed final and reference previews, multiplied by four and capped at 255. Black indicates a match. Saved previews have a maximum edge of 800 pixels. Portrait previews may be reduced further from the fitting comparison grid.
+
+The render writes `decoded.jpg`, `geometry.jpg` and `final.jpg`, plus `retouched.jpg` and `gradients.jpg` when those edits are present. The intermediate images use the same direct sRGB display conversion as the aligned source.
+
 ## Embedded settings
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the original image samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.

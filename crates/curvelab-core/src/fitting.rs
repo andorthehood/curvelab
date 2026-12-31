@@ -5,12 +5,15 @@ mod optimize;
 mod simplify;
 
 use crate::color::{ColorTransform, PreparedTransform, is_monochrome, srgb8_to_oklab};
+use crate::diagnostics::Diagnostics;
 use crate::geometry::{resize_pair, resize_reference};
 use crate::renderer::render_curves;
 use crate::settings::{CurveSet, Settings};
 use anyhow::{Result, ensure};
 use image::{ImageBuffer, Pixel, Rgb32FImage, RgbImage};
 use rayon::prelude::*;
+use serde::Serialize;
+use serde_json::json;
 use std::{borrow::Cow, collections::BTreeMap};
 
 const MAX_PAIRED_EDGE: u32 = 850;
@@ -90,6 +93,16 @@ pub fn fit(
     reference: &RgbImage,
     options: &FitOptions,
 ) -> Result<(CurveSet, ColorTransform)> {
+    fit_with_report(source, reference, options, None)
+}
+
+/// Fit the same curves while optionally recording candidate decisions and previews.
+pub fn fit_with_report(
+    source: &Rgb32FImage,
+    reference: &RgbImage,
+    options: &FitOptions,
+    mut report: Option<&mut Diagnostics>,
+) -> Result<(CurveSet, ColorTransform)> {
     options.validate()?;
     let FitOptions {
         points,
@@ -117,11 +130,8 @@ pub fn fit(
         &dense,
         options,
         &working,
+        report.as_deref_mut(),
     )?;
-    if matches!(curves, CurveSet::Monochrome { .. }) {
-        return Ok((curves, color_transform.clone()));
-    }
-
     let candidates = adjustment::candidates(
         &optimizer_source,
         &optimizer_reference,
@@ -138,7 +148,44 @@ pub fn fit(
         color_transform.clone(),
         baseline_preview,
         candidates,
+        report,
     )
+}
+
+fn channel_values<T: Serialize>(
+    curves: &CurveSet,
+    value: impl Fn(&[Point]) -> T,
+) -> serde_json::Value {
+    match curves {
+        CurveSet::Monochrome { gray, .. } => json!({"gray": value(gray)}),
+        CurveSet::Rgb {
+            red, green, blue, ..
+        } => json!({
+            "red": value(red), "green": value(green), "blue": value(blue),
+        }),
+    }
+}
+
+#[derive(Serialize)]
+struct CurveCandidate {
+    limit: usize,
+    anchors: serde_json::Value,
+    score: f64,
+    max_difference_baseline: Option<u8>,
+    max_difference_six: Option<u8>,
+    decision: &'static str,
+}
+
+fn polarity(points: &[Point]) -> &'static str {
+    let first = points[0][1];
+    let last = points[points.len() - 1][1];
+    if first < last {
+        "ascending"
+    } else if first > last {
+        "descending"
+    } else {
+        "constant"
+    }
 }
 
 /// Choose the fewest curve anchors whose preview meets the calibrated
@@ -151,6 +198,7 @@ fn fit_curve_baseline(
     dense: &CurveSet,
     options: &FitOptions,
     working: &PreparedTransform,
+    report: Option<&mut Diagnostics>,
 ) -> Result<(CurveSet, Option<RgbImage>)> {
     let FitOptions {
         trim,
@@ -161,22 +209,34 @@ fn fit_curve_baseline(
     } = *options;
     let mut prepared =
         PreparedFit::new(optimizer_source, optimizer_reference, dense, trim, working)?;
-    let mut fit = |limit| prepared.finish(limit, working);
-
-    if max_control_points == Some(0) {
-        return Ok((fit(0)?.curves, None));
-    }
+    let mut measured = Vec::new();
+    let mut fit = |limit, measured: &mut Vec<CurveCandidate>| {
+        let candidate = prepared.finish(limit, working)?;
+        if report.is_some() {
+            measured.push(CurveCandidate {
+                limit,
+                anchors: channel_values(&candidate.curves, |points| points.len()),
+                score: candidate.score,
+                max_difference_baseline: None,
+                max_difference_six: None,
+                decision: "baseline comparison",
+            });
+        }
+        Ok::<_, anyhow::Error>(candidate)
+    };
     let dense_count = largest_curve(dense);
     let maximum = max_control_points.unwrap_or(dense_count).min(dense_count);
-    if maximum == 2 {
-        return Ok((fit(2)?.curves, None));
-    }
-
-    let limits = baseline_limits(maximum, max_control_points.is_none());
+    let limits = if max_control_points == Some(0) {
+        vec![0]
+    } else if maximum == 2 {
+        vec![2]
+    } else {
+        baseline_limits(maximum, max_control_points.is_none())
+    };
     let mut fitted = BTreeMap::new();
     let mut best = None::<(usize, f64)>;
     for limit in limits {
-        let candidate = fit(limit)?;
+        let candidate = fit(limit, &mut measured)?;
         if best.is_none_or(|(_, score)| candidate.score < score) {
             best = Some((limit, candidate.score));
         }
@@ -186,46 +246,109 @@ fn fit_curve_baseline(
     let (baseline_limit, _) = best.expect("At least one baseline fit");
     let baseline = fitted[&baseline_limit].clone();
     let baseline_count = largest_curve(&baseline);
-    if baseline_count == 2 {
-        return Ok((baseline, None));
-    }
-    let baseline_preview = preview(source, &baseline, color_transform)?;
+    let mut selected_limit = baseline_limit;
+    let mut selected = baseline;
+    let mut selected_preview = None;
+    if baseline_count > 2 && max_control_points != Some(0) {
+        let baseline_preview = preview(source, &selected, color_transform)?;
 
-    // A richer fit can differ from six even when its reference score improves.
-    // Reductions below six must also preserve the calibrated six-point preview.
-    let calibration_preview = if maximum >= CALIBRATION_CONTROL_POINTS {
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            fitted.entry(CALIBRATION_CONTROL_POINTS)
-        {
-            entry.insert(fit(CALIBRATION_CONTROL_POINTS)?.curves);
-        }
-        Some(preview(
-            source,
-            &fitted[&CALIBRATION_CONTROL_POINTS],
-            color_transform,
-        )?)
-    } else {
-        None
-    };
-
-    for limit in 2..baseline_count {
-        let candidate = match fitted.remove(&limit) {
-            Some(curves) => curves,
-            None => fit(limit)?.curves,
+        // A richer fit can differ from six even when its reference score improves.
+        // Reductions below six must also preserve the calibrated six-point preview.
+        let calibration_preview = if maximum >= CALIBRATION_CONTROL_POINTS {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                fitted.entry(CALIBRATION_CONTROL_POINTS)
+            {
+                entry.insert(fit(CALIBRATION_CONTROL_POINTS, &mut measured)?.curves);
+            }
+            Some(preview(
+                source,
+                &fitted[&CALIBRATION_CONTROL_POINTS],
+                color_transform,
+            )?)
+        } else {
+            None
         };
-        let candidate_preview = preview(source, &candidate, color_transform)?;
-        if maximum_channel_difference(&candidate_preview, &baseline_preview) > tolerance {
-            continue;
+
+        for limit in 2..baseline_count {
+            let candidate = match fitted.remove(&limit) {
+                Some(curves) => curves,
+                None => fit(limit, &mut measured)?.curves,
+            };
+            let candidate_preview = preview(source, &candidate, color_transform)?;
+            let difference = maximum_channel_difference(&candidate_preview, &baseline_preview);
+            let calibration_difference = if difference <= tolerance
+                && largest_curve(&candidate) < CALIBRATION_CONTROL_POINTS
+            {
+                calibration_preview
+                    .as_ref()
+                    .map(|calibration| maximum_channel_difference(&candidate_preview, calibration))
+            } else {
+                None
+            };
+            let decision = if difference > tolerance {
+                "exceeds baseline tolerance"
+            } else if calibration_difference.is_some_and(|value| value > tolerance) {
+                "exceeds six-point tolerance"
+            } else {
+                "first candidate within tolerance"
+            };
+            if let Some(record) = measured.iter_mut().find(|record| record.limit == limit) {
+                record.max_difference_baseline = Some(difference);
+                record.max_difference_six = calibration_difference;
+                record.decision = decision;
+            }
+            if difference <= tolerance
+                && calibration_difference.is_none_or(|value| value <= tolerance)
+            {
+                selected_limit = limit;
+                selected = candidate;
+                selected_preview = Some(candidate_preview);
+                break;
+            }
         }
-        if largest_curve(&candidate) < CALIBRATION_CONTROL_POINTS
-            && let Some(calibration) = &calibration_preview
-            && maximum_channel_difference(&candidate_preview, calibration) > tolerance
-        {
-            continue;
+        if selected_preview.is_none() {
+            selected_preview = Some(baseline_preview);
         }
-        return Ok((candidate, Some(candidate_preview)));
     }
-    Ok((baseline, Some(baseline_preview)))
+    if let Some(report) = report {
+        let reason = if max_control_points == Some(0) {
+            "dense curves requested"
+        } else if baseline_count == 2 {
+            "baseline already has the minimum anchor count"
+        } else if selected_limit == baseline_limit {
+            "no smaller candidate passed the tolerance checks"
+        } else {
+            "first candidate within tolerance"
+        };
+        for candidate in &mut measured {
+            if candidate.limit == selected_limit {
+                candidate.decision = reason;
+            } else if candidate.limit == baseline_limit {
+                candidate.decision = "lowest baseline score";
+            }
+        }
+        let sample_pairs = match &prepared {
+            PreparedFit::Monochrome { samples, .. } => samples.len(),
+            PreparedFit::Rgb { samples, .. } => samples.len(),
+        };
+        report.fitting = Some(json!({
+            "working_color_space": color_transform.working_color_space,
+            "points": options.points,
+            "downsample": options.downsample,
+            "optimizer_source_dimensions": optimizer_source.dimensions(),
+            "optimizer_reference_dimensions": optimizer_reference.dimensions(),
+            "sample_pairs": sample_pairs,
+            "trim": trim,
+            "tolerance": tolerance,
+            "max_control_points": max_control_points,
+            "initial_polarity": channel_values(dense, polarity),
+            "baseline_limit": baseline_limit,
+            "selected_limit": selected_limit,
+            "selection_reason": reason,
+            "candidates": measured,
+        }));
+    }
+    Ok((selected, selected_preview))
 }
 
 /// Use the same native-to-preview rendering as adaptive anchor selection,
@@ -236,9 +359,10 @@ fn choose_matrix_fit(
     curves: CurveSet,
     transform: ColorTransform,
     baseline_preview: Option<RgbImage>,
-    candidates: Vec<(CurveSet, ColorTransform)>,
+    candidates: Vec<adjustment::Candidate>,
+    mut report: Option<&mut Diagnostics>,
 ) -> Result<(CurveSet, ColorTransform)> {
-    if candidates.is_empty() {
+    if candidates.is_empty() && report.is_none() {
         return Ok((curves, transform));
     }
     let baseline = match baseline_preview {
@@ -261,24 +385,95 @@ fn choose_matrix_fit(
         .collect();
     let reference_error = preview_error(&baseline, &target, &target_lab);
     let mut best_error = reference_error;
+    let mut measured = Vec::new();
+    let mut preview_index = None;
+    let mut selected_index = None;
     let mut best = (curves, transform);
-    for (curves, transform) in candidates {
-        if curves == best.0 && transform == best.1 {
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let adjustment::Candidate {
+            curves,
+            transform,
+            balance,
+            score,
+            sample_pairs,
+        } = candidate;
+        let identical = curves == best.0 && transform == best.1;
+        if identical && report.is_none() {
             continue;
         }
         let candidate = preview(source, &curves, &transform)?;
         let error = preview_error(&candidate, &target, &target_lab);
-        if error.improves(reference_error) && error.prefers(best_error) {
+        let accepted = !identical && error.improves(reference_error) && error.prefers(best_error);
+        if let Some(report) = report.as_deref_mut() {
+            let decision = if identical {
+                "identical to current best"
+            } else if error.rgb > reference_error.rgb {
+                "mean RGB error increased"
+            } else if error.perceptual > reference_error.perceptual {
+                "mean OKLab error increased"
+            } else if !error.improves(reference_error) {
+                "no improvement over curve-only fit"
+            } else if accepted {
+                "accepted"
+            } else {
+                "current best has lower error or ties"
+            };
+            measured.push(json!({
+                "index": index,
+                "balance": balance,
+                "score": score,
+                "sample_pairs": sample_pairs,
+                "matrix": transform.input_adjustment_matrix,
+                "curves": curves,
+                "errors": error,
+                "decision": decision,
+            }));
+            if preview_index.is_none() || accepted {
+                report.previews.insert("matrix-candidate.jpg", candidate);
+                preview_index = Some(index);
+            }
+        }
+        if accepted {
             best_error = error;
             best = (curves, transform);
+            selected_index = Some(index);
         }
+    }
+    if let Some(report) = report {
+        let (status, reason) = if matches!(best.0, CurveSet::Monochrome { .. }) {
+            ("skipped", "monochrome input requires no RGB adjustment")
+        } else if measured.is_empty() {
+            ("skipped", "initial matrix outside optimizer range")
+        } else if selected_index.is_some() {
+            (
+                "accepted",
+                "lowest mean OKLab error, then RGB error, without worsening either baseline metric",
+            )
+        } else {
+            ("retained", "no candidate improved on the curve-only fit")
+        };
+        report.matrix = Some(json!({
+            "status": status,
+            "reason": reason,
+            "baseline_errors": reference_error,
+            "candidates": measured,
+            "selected_candidate": selected_index,
+            "preview_candidate": preview_index,
+            "final_matrix": best.1.input_adjustment_matrix,
+            "final_errors": best_error,
+        }));
+        report.aligned_source(source, baseline.dimensions())?;
+        report.previews.insert("reference.jpg", target.into_owned());
+        report.previews.insert("curve-only.jpg", baseline);
     }
     Ok(best)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct PreviewError {
+    #[serde(rename = "mean_absolute_rgb")]
     rgb: f64,
+    #[serde(rename = "mean_oklab")]
     perceptual: f64,
 }
 
@@ -806,7 +1001,14 @@ mod tests {
             curves.clone(),
             baseline.clone(),
             None,
-            vec![(curves.clone(), adjusted.clone())],
+            vec![adjustment::Candidate {
+                curves: curves.clone(),
+                transform: adjusted.clone(),
+                balance: 0.30,
+                score: None,
+                sample_pairs: 0,
+            }],
+            None,
         )
         .unwrap();
         assert_eq!(result, (curves.clone(), adjusted.clone()));
@@ -817,7 +1019,14 @@ mod tests {
             curves.clone(),
             baseline.clone(),
             None,
-            vec![(curves.clone(), adjusted.clone())],
+            vec![adjustment::Candidate {
+                curves: curves.clone(),
+                transform: adjusted.clone(),
+                balance: 0.30,
+                score: None,
+                sample_pairs: 0,
+            }],
+            None,
         )
         .unwrap();
         assert_eq!(result, (curves.clone(), baseline.clone()));

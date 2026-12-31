@@ -1,6 +1,6 @@
 //! Render native-resolution DNG pixels with retouch operations, gradients, geometry and curves.
 
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use image::{Rgb32FImage, RgbImage};
@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use crate::{
     bezier::PreparedBezier,
     color::{PreparedRgb, is_monochrome},
+    diagnostics::Diagnostics,
     geometry::apply_geometry,
     gradients::apply_gradients,
     retouch::apply_retouches,
@@ -70,15 +71,47 @@ pub fn render_curves(image: &Rgb32FImage, settings: &Settings) -> Result<RgbImag
 /// Apply retouches, then exposure gradients and geometry, returning linear RGB.
 /// An image with saved patch operations requires its source DNG to read the embedded patches.
 pub fn prepare_image(
-    mut image: Rgb32FImage,
+    image: Rgb32FImage,
     settings: &Settings,
     source_dng: Option<&Path>,
 ) -> Result<Rgb32FImage> {
+    prepare_image_with_report(image, settings, source_dng, None)
+}
+
+pub fn prepare_image_with_report(
+    mut image: Rgb32FImage,
+    settings: &Settings,
+    source_dng: Option<&Path>,
+    mut report: Option<&mut Diagnostics>,
+) -> Result<Rgb32FImage> {
+    if let Some(report) = report.as_deref_mut() {
+        report.linear_preview("decoded.jpg", &image, image.dimensions())?;
+    }
+    let start = Instant::now();
     if !settings.retouches.is_empty() {
         apply_retouches(&mut image, &settings.retouches, source_dng)?;
     }
+    if let Some(report) = report.as_deref_mut() {
+        report.timing("retouching", start);
+        if !settings.retouches.is_empty() {
+            report.linear_preview("retouched.jpg", &image, image.dimensions())?;
+        }
+    }
+    let start = Instant::now();
     apply_gradients(&mut image, &settings.gradients)?;
-    apply_geometry(image, settings.geometry.rotation, settings.geometry.crop)
+    if let Some(report) = report.as_deref_mut() {
+        report.timing("gradients", start);
+        if !settings.gradients.is_empty() {
+            report.linear_preview("gradients.jpg", &image, image.dimensions())?;
+        }
+    }
+    let start = Instant::now();
+    let cropped = apply_geometry(image, settings.geometry.rotation, settings.geometry.crop)?;
+    if let Some(report) = report {
+        report.timing("geometry", start);
+        report.linear_preview("geometry.jpg", &cropped, cropped.dimensions())?;
+    }
+    Ok(cropped)
 }
 
 /// Apply image edits and geometry before rendering the color or monochrome curves.

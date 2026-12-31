@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Args;
-use curvelab_core::{dng::load_dng, embedded::read_settings, renderer::render};
+use curvelab_core::{embedded::read_settings, renderer::prepare_image_with_report};
 
-use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
+use super::output::{
+    OutputArgs, check_output, decode_input, publish_jpeg, stage_render, with_diagnostics,
+};
 
 #[derive(Args)]
 pub(super) struct RenderArgs {
@@ -20,18 +22,30 @@ pub(super) fn run(args: RenderArgs) -> Result<()> {
         .output
         .unwrap_or_else(|| args.dng.with_extension("matched.jpg"));
     let destination = check_output(&[&args.dng], &output_path, args.options.force)?;
-    let settings = read_settings(&args.dng)?;
-    let source = load_dng(&args.dng).context("Cannot load the linear DNG")?;
-    let image = render(source, &settings, Some(&args.dng))?;
-    let staged = stage_jpeg(&destination, &image, args.options.quality)?;
-    publish_jpeg(staged, &destination, args.options.force)?;
-    println!(
-        "JPEG: {} ({} × {})",
-        output_path.display(),
-        image.width(),
-        image.height()
-    );
-    Ok(())
+    with_diagnostics(
+        args.options.debug_dir.as_deref(),
+        &destination,
+        |mut report| {
+            let settings = read_settings(&args.dng)?;
+            let source = decode_input(&args.dng, report.as_deref_mut())?;
+            let source = prepare_image_with_report(
+                source,
+                &settings,
+                Some(&args.dng),
+                report.as_deref_mut(),
+            )?;
+            let (staged, (width, height)) = stage_render(
+                &source,
+                &settings,
+                &destination,
+                args.options.quality,
+                report,
+            )?;
+            publish_jpeg(staged, &destination, args.options.force)?;
+            println!("JPEG: {} ({width} × {height})", output_path.display());
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

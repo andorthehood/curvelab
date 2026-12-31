@@ -1,6 +1,7 @@
 //! The CurveLab image pipeline, shared by the CLI and future editor.
 pub mod bezier;
 pub mod color;
+pub mod diagnostics;
 pub mod dng;
 pub mod embedded;
 pub mod fitting;

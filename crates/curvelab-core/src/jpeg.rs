@@ -50,6 +50,10 @@ pub fn load_reference(path: &Path) -> Result<RgbImage> {
 }
 
 pub fn save_jpeg(path: &Path, image: &RgbImage, quality: u8) -> Result<()> {
+    write_jpeg(File::create(path)?, image, quality)
+}
+
+pub(crate) fn write_jpeg(file: File, image: &RgbImage, quality: u8) -> Result<()> {
     anyhow::ensure!(
         (1..=100).contains(&quality),
         "JPEG quality must be between 1 and 100"
@@ -57,7 +61,7 @@ pub fn save_jpeg(path: &Path, image: &RgbImage, quality: u8) -> Result<()> {
     let width = u16::try_from(image.width()).context("Image is too wide for JPEG")?;
     let height = u16::try_from(image.height()).context("Image is too tall for JPEG")?;
     let profile = Profile::new_srgb().icc()?;
-    let mut writer = BufWriter::new(File::create(path)?);
+    let mut writer = BufWriter::new(file);
     let mut encoder = Encoder::new(&mut writer, quality);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
     encoder.add_icc_profile(&profile)?;

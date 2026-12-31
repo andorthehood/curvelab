@@ -237,6 +237,10 @@ pub(super) struct RgbSamples {
 }
 
 impl RgbSamples {
+    pub(super) fn len(&self) -> usize {
+        self.target_lab.len()
+    }
+
     pub(super) fn new(
         source: &Rgb32FImage,
         reference: &RgbImage,
@@ -268,6 +272,10 @@ pub(super) struct GraySamples {
 }
 
 impl GraySamples {
+    pub(super) fn len(&self) -> usize {
+        self.target.len()
+    }
+
     pub(super) fn new(
         source: &Rgb32FImage,
         reference: &RgbImage,

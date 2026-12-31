@@ -1,20 +1,21 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use curvelab_core::{
     color::{ColorTransform, WorkingColorSpace},
-    dng::load_dng,
     embedded::{has_settings, read_settings, write_settings},
-    fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit},
+    fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit_with_report},
     geometry::apply_geometry,
     jpeg::load_reference,
-    registration::estimate_geometry,
-    renderer::{prepare_image, render_curves},
+    registration::estimate_geometry_with_report,
+    renderer::prepare_image_with_report,
     settings::{CurveSet, Settings},
 };
 
-use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
+use super::output::{
+    OutputArgs, check_output, decode_input, publish_jpeg, stage_render, with_diagnostics,
+};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ColorSpaceArg {
@@ -88,70 +89,106 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         &output_path,
         args.options.force,
     )?;
-    ensure!(
-        args.options.force || !has_settings(&args.dng)?,
-        "{} already contains CurveLab settings; use --force to replace them",
-        args.dng.display()
-    );
-    let mut existing = if args.preserve_edits {
-        Some(read_settings(&args.dng).context("Cannot refit without current CurveLab settings")?)
-    } else {
-        None
-    };
-    let source = load_dng(&args.dng).context("Cannot load the linear DNG")?;
-    let reference = load_reference(&args.reference).context("Cannot load the reference JPEG")?;
-    let (rotation, crop) = estimate_geometry(&source, &reference)?;
-    let source = if let Some(settings) = existing.as_mut() {
-        settings.geometry.rotation = rotation;
-        settings.geometry.crop = crop;
-        prepare_image(source, settings, Some(&args.dng))?
-    } else {
-        apply_geometry(source, rotation, crop)?
-    };
-    let (curves, color_transform) = fit(&source, &reference, &fit_options)?;
-    let mut settings = Settings::new(rotation, crop, color_transform, curves);
-    if let Some(existing) = existing {
-        settings.retouches = existing.retouches;
-        settings.gradients = existing.gradients;
-    }
-    let image = render_curves(&source, &settings)?;
-    let staged = stage_jpeg(&destination, &image, args.options.quality)?;
-    write_settings(&args.dng, &settings, args.options.force)?;
-    publish_jpeg(staged, &destination, args.options.force)
-        .context("Settings were embedded successfully; JPEG export failed. Use render to retry.")?;
-    println!("Rotation: {rotation:.3}°, crop: {crop:?}");
-    println!("Optimizer downsampling factor: {}", args.downsample);
-    let matrix_status = if settings.color.transform.input_adjustment_matrix
-        == fit_options.color_transform.input_adjustment_matrix
-    {
-        "identity retained"
-    } else {
-        "adjustment accepted"
-    };
-    println!("Matrix fit: perceptual ({matrix_status})");
-    println!(
-        "Working space: {}",
-        settings.color.transform.working_color_space.label()
-    );
-    match &settings.color.curves {
-        CurveSet::Rgb {
-            red, green, blue, ..
-        } => println!(
-            "Control points: red {}, green {}, blue {}",
-            red.len(),
-            green.len(),
-            blue.len()
-        ),
-        CurveSet::Monochrome { gray, .. } => println!("Control points: gray {}", gray.len()),
-    }
-    println!("Settings embedded in: {}", args.dng.display());
-    println!(
-        "JPEG: {} ({} × {})",
-        output_path.display(),
-        image.width(),
-        image.height()
-    );
-    Ok(())
+    with_diagnostics(
+        args.options.debug_dir.as_deref(),
+        &destination,
+        |mut report| {
+            ensure!(
+                args.options.force || !has_settings(&args.dng)?,
+                "{} already contains CurveLab settings; use --force to replace them",
+                args.dng.display()
+            );
+            let mut existing = if args.preserve_edits {
+                Some(
+                    read_settings(&args.dng)
+                        .context("Cannot refit without current CurveLab settings")?,
+                )
+            } else {
+                None
+            };
+            let source = decode_input(&args.dng, report.as_deref_mut())?;
+            let start = Instant::now();
+            let reference =
+                load_reference(&args.reference).context("Cannot load the reference JPEG")?;
+            if let Some(report) = report.as_deref_mut() {
+                report.timing("reference_decoding", start);
+            }
+            let start = Instant::now();
+            let (rotation, crop) =
+                estimate_geometry_with_report(&source, &reference, report.as_deref_mut())?;
+            if let Some(report) = report.as_deref_mut() {
+                report.timing("alignment", start);
+            }
+            let source = if let Some(settings) = existing.as_mut() {
+                settings.geometry.rotation = rotation;
+                settings.geometry.crop = crop;
+                prepare_image_with_report(source, settings, Some(&args.dng), report.as_deref_mut())?
+            } else {
+                let start = Instant::now();
+                let aligned = apply_geometry(source, rotation, crop)?;
+                if let Some(report) = report.as_deref_mut() {
+                    report.timing("geometry", start);
+                }
+                aligned
+            };
+            let start = Instant::now();
+            let (curves, color_transform) =
+                fit_with_report(&source, &reference, &fit_options, report.as_deref_mut())?;
+            if let Some(report) = report.as_deref_mut() {
+                report.timing("fitting", start);
+            }
+            let mut settings = Settings::new(rotation, crop, color_transform, curves);
+            if let Some(existing) = existing {
+                settings.retouches = existing.retouches;
+                settings.gradients = existing.gradients;
+            }
+            let (staged, (width, height)) = stage_render(
+                &source,
+                &settings,
+                &destination,
+                args.options.quality,
+                report.as_deref_mut(),
+            )?;
+            let start = Instant::now();
+            write_settings(&args.dng, &settings, args.options.force)?;
+            if let Some(report) = report {
+                report.timing("embedding", start);
+            }
+            publish_jpeg(staged, &destination, args.options.force).context(
+                "Settings were embedded successfully; JPEG export failed. Use render to retry.",
+            )?;
+            println!("Rotation: {rotation:.3}°, crop: {crop:?}");
+            println!("Optimizer downsampling factor: {}", args.downsample);
+            let matrix_status = if settings.color.transform.input_adjustment_matrix
+                == fit_options.color_transform.input_adjustment_matrix
+            {
+                "identity retained"
+            } else {
+                "adjustment accepted"
+            };
+            println!("Matrix fit: perceptual ({matrix_status})");
+            println!(
+                "Working space: {}",
+                settings.color.transform.working_color_space.label()
+            );
+            match &settings.color.curves {
+                CurveSet::Rgb {
+                    red, green, blue, ..
+                } => println!(
+                    "Control points: red {}, green {}, blue {}",
+                    red.len(),
+                    green.len(),
+                    blue.len()
+                ),
+                CurveSet::Monochrome { gray, .. } => {
+                    println!("Control points: gray {}", gray.len())
+                }
+            }
+            println!("Settings embedded in: {}", args.dng.display());
+            println!("JPEG: {} ({width} × {height})", output_path.display());
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
