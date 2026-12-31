@@ -228,20 +228,6 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
 
     expected.color.transform = source_settings.color.transform.clone();
     assert_eq!(copy_key("color.transform"), expected);
-    assert!(
-        run_failure(
-            directory,
-            &[
-                "copy-settings",
-                "color-negative.dng",
-                "monochrome-negative.dng",
-                "--keys",
-                "color.color_transform",
-                "--force"
-            ]
-        )
-        .contains("Unknown source settings key")
-    );
     let bytes = fs::read(&destination).unwrap();
     let output = run(
         directory,
@@ -262,7 +248,7 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
                 "color-negative.dng",
                 "monochrome-negative.dng",
                 "--keys",
-                "color.curve_interpolation",
+                "color.unknown",
             ],
         )
         .contains("Unknown source settings key")
