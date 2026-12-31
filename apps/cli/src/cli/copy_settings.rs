@@ -56,9 +56,9 @@ mod tests {
             "from.dng",
             "to.dng",
             "--keys",
-            "color.curves,crop",
+            "color.curves,geometry.crop",
             "--keys",
-            "color.color_transform.input_adjustment_matrix",
+            "color.transform.input_adjustment_matrix",
             "--force",
         ])
         .unwrap();
@@ -69,8 +69,8 @@ mod tests {
             args.keys,
             [
                 "color.curves",
-                "crop",
-                "color.color_transform.input_adjustment_matrix"
+                "geometry.crop",
+                "color.transform.input_adjustment_matrix"
             ]
         );
         assert!(args.force);

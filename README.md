@@ -81,8 +81,8 @@ curvelab render next-scan.dng -o next-photo.jpg
 Add `--keys` to select other top-level settings or narrower dot-separated object paths. The flag accepts comma-separated keys and can be repeated. Anchor arrays, matrices and lists of local edits are copied in their entirety. A nested path must exist in both settings objects. Copy `color.curves` as a whole to transfer the interpolation method and anchors together, including when changing between RGB and monochrome.
 
 ```sh
-curvelab copy-settings graded.dng next-scan.dng --keys color,crop,rotation --force
-curvelab copy-settings graded.dng next-scan.dng --keys color.curves --keys color.color_transform.input_adjustment_matrix --force
+curvelab copy-settings graded.dng next-scan.dng --keys color,geometry --force
+curvelab copy-settings graded.dng next-scan.dng --keys color.curves --keys color.transform.input_adjustment_matrix --force
 curvelab copy-settings graded.dng next-scan.dng --keys retouches,gradients --force
 ```
 
@@ -129,7 +129,7 @@ Select the curve working space with `--working-color-space prophoto-rgb` (the de
 
 Input matrix fitting minimizes perceptual OKLab error. Neutral monochrome scans and references use a single gray curve with the identity matrix and skip joint RGB matrix optimization.
 
-Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color.color_transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
+Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color.transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
 
 The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding pixel pairs, selected reproducibly from the aligned images. `--downsample` sets the optimizer sampling factor, with a default of 2 that halves each dimension of the smaller aligned image. The factor can be fractional and must be at least 1. Use `--downsample 1` to sample at native resolution. In that case, when the images have different resolutions, optimization samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image.
 
@@ -153,16 +153,18 @@ The fitter aligns the images automatically, checking both contrast polarities an
 
 CurveLab stores the JSON value of the `Settings` property in the XMP namespace `https://github.com/andorthehood/curvelab/ns/1.0/`. DNG metadata updates preserve the original image samples and existing XMP properties. Settings are written to a temporary copy and checked before replacing the DNG.
 
-Version 1 requires a `color` object, geometry, and `retouches` and `gradients` arrays. The `color` object contains the display color space, working-space transform and a `curves` object with an explicit mode, interpolation method and anchor coordinates. Its `color_transform` requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image. The current schema strictly requires this grouped layout and rejects unknown or missing fields.
+Version 1 requires a `color` object, a `geometry` object with `rotation` and `crop`, and `retouches` and `gradients` arrays. The `color` object contains the display color space, working-space transform and a `curves` object with an explicit mode, interpolation method and anchor coordinates. Its `transform` requires both `working_color_space` and `input_adjustment_matrix`. The display color space defines the space used for matching the reference and encoding the rendered image. The current schema strictly requires this grouped layout and rejects unknown or missing fields.
 
 ```json
 {
   "version": 1,
-  "rotation": 0.35,
-  "crop": [0.04, 0.12, 0.90, 0.94],
+  "geometry": {
+    "rotation": 0.35,
+    "crop": [0.04, 0.12, 0.90, 0.94]
+  },
   "color": {
     "display_color_space": "srgb",
-    "color_transform": {
+    "transform": {
       "working_color_space": "prophoto_rgb",
       "input_adjustment_matrix": [
         [1, 0, 0],
@@ -248,8 +250,8 @@ A saved removal stores a reference to the original DNG replacement image and the
     "digest": "0F79552DC0A33B31E7DCDFA99A0153C8"
   },
   "target": [40, 43, 1360, 1684],
-  "remap": [[0.028946364, 0.313939124], [0.008789197, 0.115907528], [0.004791333, 0.053604946]],
-  "gamma": "srgb",
+  "linear_rgb_ranges": [[0.028946364, 0.313939124], [0.008789197, 0.115907528], [0.004791333, 0.053604946]],
+  "transfer_function": "srgb",
   "opacity": 1.0
 }
 ```
@@ -269,7 +271,7 @@ Non-generative removals use the same `patch` mode with a geometric mask. The `ge
 
 The non-generative patch pixels already incorporate edge feathering. Tests against saved Lightroom JPEGs showed better results when applying the patch within the original geometric mask and applying opacity once. The geometric mask uses the union of brush dabs or the ellipse, with no additional feathering.
 
-The digests identify the selected RGB patch and any embedded alpha mask in the DNG BigTable. Target bounds use uncropped image pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. Each remap pair specifies the minimum and maximum linear input value for a decoded RGB channel. The renderer reverses the saved patch gamma, remaps those values, and blends the result using the selected mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
+The digests identify the selected RGB patch and any embedded alpha mask in the DNG BigTable. Target bounds use uncropped image pixel coordinates `[left, top, right, bottom]` with an exclusive right and bottom edge. The `transfer_function` is either `linear` or `srgb`. The renderer decodes the stored samples using that transfer function, maps them into the minimum and maximum values in `linear_rgb_ranges` in red, green and blue order, then blends the result using the selected mask and opacity. Rendering is offline and reads the patch bytes directly from the DNG, using only CurveLab's JSON for the operation parameters. Keep the referenced image blocks in the DNG when editing its metadata.
 
 The `gradients` array stores individual exposure adjustments. A linear gradient describes the points at zero and full mask strength. A radial gradient describes the unrotated ellipse bounds, its rotation, feather fraction and whether the effect applies inside the ellipse. The coordinates refer to the uncropped image's width and height and may extend outside the image.
 

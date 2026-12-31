@@ -13,7 +13,8 @@ use crate::{
     saved_patch::validate_saved_patch,
     scan::decoded_dimensions,
     settings::{
-        PatchGamma, PatchMask, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot, SavedPatch,
+        PatchMask, PatchTransferFunction, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot,
+        SavedPatch,
     },
 };
 
@@ -363,10 +364,10 @@ fn parse_saved_patch(area: Node<'_, '_>) -> Result<(SavedPatch, [u32; 2])> {
         required_number(area, "pm_black_level")? == 0.0,
         "Unsupported Lightroom patch black level"
     );
-    let gamma = match required(area, "pm_gamma_type")? {
-        "0" => PatchGamma::Linear,
-        "1" => PatchGamma::Srgb,
-        value => anyhow::bail!("Unsupported Lightroom patch gamma {value}"),
+    let transfer_function = match required(area, "pm_gamma_type")? {
+        "0" => PatchTransferFunction::Linear,
+        "1" => PatchTransferFunction::Srgb,
+        value => anyhow::bail!("Unsupported Lightroom patch transfer function {value}"),
     };
     let mask = if property(area, "pm_patch_mask")?.is_some()
         || property(area, "pm_mask_remap_info")?.is_some()
@@ -391,12 +392,12 @@ fn parse_saved_patch(area: Node<'_, '_>) -> Result<(SavedPatch, [u32; 2])> {
             patch_coordinate(area, "pm_target_right")?,
             patch_coordinate(area, "pm_target_bottom")?,
         ],
-        remap: [
+        linear_rgb_ranges: [
             patch_remap(area, "pm_remap_info_0")?,
             patch_remap(area, "pm_remap_info_1")?,
             patch_remap(area, "pm_remap_info_2")?,
         ],
-        gamma,
+        transfer_function,
         opacity: required_number(area, "Opacity")?,
     };
     // Bounds are in the uncropped scanner pixel space. The binary loader
@@ -688,12 +689,12 @@ mod tests {
                     digest: "0F79552DC0A33B31E7DCDFA99A0153C8".to_owned(),
                 },
                 target: [40, 43, 1360, 1684],
-                remap: [
+                linear_rgb_ranges: [
                     [0.028946364, 0.313939124],
                     [0.008789197, 0.115907528],
                     [0.004791333, 0.053604946],
                 ],
-                gamma: PatchGamma::Srgb,
+                transfer_function: PatchTransferFunction::Srgb,
                 opacity: 0.8,
             })
         );
@@ -706,12 +707,12 @@ mod tests {
                 },
             },
             target: [1900, 2345, 1954, 2432],
-            remap: [
+            linear_rgb_ranges: [
                 [0.127656981, 0.201800570],
                 [0.056473639, 0.096116580],
                 [0.029312581, 0.057694361],
             ],
-            gamma: PatchGamma::Srgb,
+            transfer_function: PatchTransferFunction::Srgb,
             opacity: 1.0,
         };
         assert_eq!(parsed.spots[2], RetouchOperation::Patch(local.clone()));
@@ -744,7 +745,7 @@ mod tests {
         let RetouchOperation::Patch(patch) = &parsed.spots[0] else {
             panic!("Expected generated patch")
         };
-        assert_eq!(patch.gamma, PatchGamma::Linear);
+        assert_eq!(patch.transfer_function, PatchTransferFunction::Linear);
     }
 
     #[test]

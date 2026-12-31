@@ -103,10 +103,7 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
             vec![[0.0, 1.0], [1.0, 0.0]],
         ),
     );
-    source_settings
-        .color
-        .color_transform
-        .input_adjustment_matrix[0] = [0.9, 0.1, 0.0];
+    source_settings.color.transform.input_adjustment_matrix[0] = [0.9, 0.1, 0.0];
     source_settings
         .retouches
         .push(RetouchOperation::Clone(RetouchSpot {
@@ -139,8 +136,8 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
     let copied = inspect(directory, "monochrome-negative.dng");
     assert_eq!(copied.color, source_settings.color);
     assert_eq!(copied.version, SETTINGS_VERSION);
-    assert_eq!(copied.rotation, 0.0);
-    assert_eq!(copied.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(copied.geometry.rotation, 0.0);
+    assert_eq!(copied.geometry.crop, [0.0, 0.0, 1.0, 1.0]);
     assert!(copied.retouches.is_empty());
     assert!(copied.gradients.is_empty());
     assert_eq!(load_dng(&destination).unwrap(), destination_image);
@@ -170,25 +167,38 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
         "color-negative.dng",
         "monochrome-negative.dng",
         "--keys",
-        "color,crop",
+        "color,geometry.crop",
         "--keys",
-        "rotation",
+        "geometry.rotation",
     ];
     assert!(run_failure(directory, &geometry_args).contains("--force"));
     assert_eq!(fs::read(&destination).unwrap(), bytes);
+    let mut expected = copied;
+    let copy_key = |key: &str| {
+        run(
+            directory,
+            &[
+                "copy-settings",
+                "color-negative.dng",
+                "monochrome-negative.dng",
+                "--keys",
+                key,
+                "--force",
+            ],
+        );
+        inspect(directory, "monochrome-negative.dng")
+    };
+    expected.geometry.crop = source_settings.geometry.crop;
+    assert_eq!(copy_key("geometry.crop"), expected);
+    expected.geometry.rotation = source_settings.geometry.rotation;
+    assert_eq!(copy_key("geometry.rotation"), expected);
     geometry_args.push("--force");
     run(directory, &geometry_args);
-    let mut expected = copied;
-    expected.crop = source_settings.crop;
-    expected.rotation = source_settings.rotation;
     assert_eq!(inspect(directory, "monochrome-negative.dng"), expected);
 
     // A nested selector updates the matrix independently of the profile.
-    source_settings.color.color_transform = ColorTransform::new(WorkingColorSpace::AdobeRgb);
-    source_settings
-        .color
-        .color_transform
-        .input_adjustment_matrix[0] = [0.8, 0.1, 0.1];
+    source_settings.color.transform = ColorTransform::new(WorkingColorSpace::AdobeRgb);
+    source_settings.color.transform.input_adjustment_matrix[0] = [0.8, 0.1, 0.1];
     source_settings.color.curves = CurveSet::rgb(
         vec![[0.0, 0.0], [1.0, 0.9]],
         vec![[0.0, 0.0], [1.0, 0.8]],
@@ -203,21 +213,35 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
             "color-negative.dng",
             "monochrome-negative.dng",
             "--keys",
-            "color.curves,color.color_transform.input_adjustment_matrix",
+            "color.curves,color.transform.input_adjustment_matrix",
             "--force",
         ],
     );
     expected.color.curves = source_settings.color.curves.clone();
-    expected.color.color_transform.input_adjustment_matrix = source_settings
-        .color
-        .color_transform
-        .input_adjustment_matrix;
+    expected.color.transform.input_adjustment_matrix =
+        source_settings.color.transform.input_adjustment_matrix;
     assert_eq!(inspect(directory, "monochrome-negative.dng"), expected);
     assert_eq!(
-        expected.color.color_transform.working_color_space,
+        expected.color.transform.working_color_space,
         WorkingColorSpace::DisplayP3
     );
 
+    expected.color.transform = source_settings.color.transform.clone();
+    assert_eq!(copy_key("color.transform"), expected);
+    assert!(
+        run_failure(
+            directory,
+            &[
+                "copy-settings",
+                "color-negative.dng",
+                "monochrome-negative.dng",
+                "--keys",
+                "color.color_transform",
+                "--force"
+            ]
+        )
+        .contains("Unknown source settings key")
+    );
     let bytes = fs::read(&destination).unwrap();
     let output = run(
         directory,
@@ -280,7 +304,7 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
             "color-negative.dng",
             "fresh.dng",
             "--keys",
-            "color.color_transform.input_adjustment_matrix",
+            "color.transform.input_adjustment_matrix",
         ],
     );
     let identity = vec![[0.0, 0.0], [1.0, 1.0]];
@@ -290,10 +314,8 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
         ColorTransform::prophoto(),
         CurveSet::rgb(identity.clone(), identity.clone(), identity),
     );
-    fresh_expected.color.color_transform.input_adjustment_matrix = source_settings
-        .color
-        .color_transform
-        .input_adjustment_matrix;
+    fresh_expected.color.transform.input_adjustment_matrix =
+        source_settings.color.transform.input_adjustment_matrix;
     assert_eq!(inspect(directory, "fresh.dng"), fresh_expected);
 
     run(
@@ -307,6 +329,18 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
             "--force",
         ],
     );
+    run(
+        directory,
+        &[
+            "copy-settings",
+            "color-negative.dng",
+            "fresh.dng",
+            "--keys",
+            "geometry",
+            "--force",
+        ],
+    );
+    fresh_expected.geometry = source_settings.geometry.clone();
     fresh_expected.retouches = source_settings.retouches.clone();
     fresh_expected.gradients = source_settings.gradients.clone();
     assert_eq!(inspect(directory, "fresh.dng"), fresh_expected);
@@ -335,11 +369,11 @@ fn color_negative_fit_migrate_refit_and_render() {
     let fitted = inspect(directory, "color-negative.dng");
     assert_eq!(fitted.version, SETTINGS_VERSION);
     assert_eq!(
-        fitted.color.color_transform.working_color_space,
+        fitted.color.transform.working_color_space,
         WorkingColorSpace::ProPhotoRgb
     );
-    assert_eq!(fitted.rotation, 0.0);
-    assert_eq!(fitted.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(fitted.geometry.rotation, 0.0);
+    assert_eq!(fitted.geometry.crop, [0.0, 0.0, 1.0, 1.0]);
     assert!(matches!(fitted.color.curves, CurveSet::Rgb { .. }));
     assert!(fitted.retouches.is_empty());
     assert!(fitted.gradients.is_empty());
@@ -372,14 +406,14 @@ fn color_negative_fit_migrate_refit_and_render() {
     assert_eq!(migrated.retouches, expected_retouches);
     assert_eq!(migrated.gradients, expected_gradients);
     assert_eq!(migrated.color, fitted.color);
-    assert_eq!(migrated.crop, fitted.crop);
-    assert_eq!(migrated.rotation, fitted.rotation);
+    assert_eq!(migrated.geometry.crop, fitted.geometry.crop);
+    assert_eq!(migrated.geometry.rotation, fitted.geometry.rotation);
 
     // Refitting must calculate geometry from the current image pair, even
     // when it preserves the previously embedded retouches and gradients.
     let mut stale_geometry = migrated;
-    stale_geometry.rotation = 180.0;
-    stale_geometry.crop = [0.1, 0.1, 0.9, 0.9];
+    stale_geometry.geometry.rotation = 180.0;
+    stale_geometry.geometry.crop = [0.1, 0.1, 0.9, 0.9];
     write_settings(&dng, &stale_geometry, true).unwrap();
 
     run(
@@ -397,8 +431,8 @@ fn color_negative_fit_migrate_refit_and_render() {
     let refitted = inspect(directory, "color-negative.dng");
     assert_eq!(refitted.retouches, expected_retouches);
     assert_eq!(refitted.gradients, expected_gradients);
-    assert_eq!(refitted.crop, fitted.crop);
-    assert_eq!(refitted.rotation, fitted.rotation);
+    assert_eq!(refitted.geometry.crop, fitted.geometry.crop);
+    assert_eq!(refitted.geometry.rotation, fitted.geometry.rotation);
     assert!(matches!(refitted.color.curves, CurveSet::Rgb { .. }));
 
     let embedded_bytes = fs::read(&dng).unwrap();
@@ -459,8 +493,8 @@ fn fits_and_renders_in_each_named_working_space() {
             ],
         );
         let mut settings = inspect(directory, &dng);
-        assert_eq!(settings.color.color_transform.working_color_space, space);
-        let expected_status = if settings.color.color_transform == ColorTransform::new(space) {
+        assert_eq!(settings.color.transform.working_color_space, space);
+        let expected_status = if settings.color.transform == ColorTransform::new(space) {
             "identity retained"
         } else {
             "adjustment accepted"
@@ -475,7 +509,7 @@ fn fits_and_renders_in_each_named_working_space() {
         assert_eq!(fitted.dimensions(), (384, 256));
 
         if space == WorkingColorSpace::DisplayP3 {
-            settings.color.color_transform.input_adjustment_matrix[0] = [0.98, 0.02, 0.0];
+            settings.color.transform.input_adjustment_matrix[0] = [0.98, 0.02, 0.0];
             write_settings(&directory.join(&dng), &settings, true).unwrap();
             assert_eq!(inspect(directory, &dng), settings);
             run(
@@ -511,8 +545,8 @@ fn optimized_matrix_fits_round_trip_through_embedded_settings() {
     );
     let settings = inspect(directory, "color-negative.dng");
     assert!(matches!(settings.color.curves, CurveSet::Rgb { .. }));
-    settings.color.color_transform.prepare().unwrap();
-    let expected_status = if settings.color.color_transform == identity {
+    settings.color.transform.prepare().unwrap();
+    let expected_status = if settings.color.transform == identity {
         "identity retained"
     } else {
         "adjustment accepted"
@@ -550,8 +584,8 @@ fn monochrome_negative_fits_and_renders_neutral_pixels() {
     );
     let settings = inspect(directory, "monochrome-negative.dng");
     assert_eq!(settings.version, SETTINGS_VERSION);
-    assert_eq!(settings.rotation, 0.0);
-    assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(settings.geometry.rotation, 0.0);
+    assert_eq!(settings.geometry.crop, [0.0, 0.0, 1.0, 1.0]);
     let CurveSet::Monochrome { gray, .. } = &settings.color.curves else {
         panic!("Expected a monochrome curve");
     };
@@ -605,10 +639,7 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
     assert!(half_resolution.contains("Optimizer downsampling factor: 2"));
     assert!(half_resolution.contains("Matrix fit: perceptual (identity retained)"));
     let half_settings = inspect(directory, "monochrome-negative.dng");
-    assert_eq!(
-        half_settings.color.color_transform,
-        ColorTransform::prophoto()
-    );
+    assert_eq!(half_settings.color.transform, ColorTransform::prophoto());
 
     let native_resolution = run(
         directory,
@@ -628,13 +659,13 @@ fn optimizer_downsampling_changes_the_fit_at_native_render_resolution() {
     assert!(native_resolution.contains("Optimizer downsampling factor: 1"));
     assert!(native_resolution.contains("Matrix fit: perceptual (identity retained)"));
     let native_settings = inspect(directory, "monochrome-negative.dng");
-    assert_eq!(
-        native_settings.color.color_transform,
-        ColorTransform::prophoto()
-    );
+    assert_eq!(native_settings.color.transform, ColorTransform::prophoto());
     assert_ne!(half_settings.color.curves, native_settings.color.curves);
-    assert_eq!(half_settings.rotation, native_settings.rotation);
-    assert_eq!(half_settings.crop, native_settings.crop);
+    assert_eq!(
+        half_settings.geometry.rotation,
+        native_settings.geometry.rotation
+    );
+    assert_eq!(half_settings.geometry.crop, native_settings.geometry.crop);
     assert_eq!(
         decoded_jpeg(&directory.join("half.jpg")).dimensions(),
         original.dimensions()
@@ -683,8 +714,8 @@ fn monochrome_positive_fits_ascending_curve_and_renders() {
     };
     assert!(gray.first().unwrap()[1] < gray.last().unwrap()[1]);
     assert!(gray.windows(2).all(|pair| pair[0][1] <= pair[1][1]));
-    assert_eq!(settings.rotation, 0.0);
-    assert_eq!(settings.crop, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(settings.geometry.rotation, 0.0);
+    assert_eq!(settings.geometry.crop, [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(load_dng(&dng).unwrap(), original);
 
     run(
