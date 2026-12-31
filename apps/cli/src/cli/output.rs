@@ -5,7 +5,7 @@ use std::fs;
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use curvelab::jpeg::save_jpeg;
+use curvelab_core::jpeg::save_jpeg;
 use image::RgbImage;
 use tempfile::NamedTempFile;
 

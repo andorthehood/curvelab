@@ -7,5 +7,5 @@
 *.jpeg
 *.JPG
 *.JPEG
-!tests/fixtures/*.dng
-!tests/fixtures/*.jpg
+!apps/cli/tests/fixtures/*.dng
+!apps/cli/tests/fixtures/*.jpg

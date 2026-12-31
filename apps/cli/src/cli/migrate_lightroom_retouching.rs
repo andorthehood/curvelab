@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab::lightroom::migrate_lightroom_retouching;
+use curvelab_core::lightroom::migrate_lightroom_retouching;
 
 #[derive(Args)]
 pub(super) struct MigrateLightroomRetouchingArgs {

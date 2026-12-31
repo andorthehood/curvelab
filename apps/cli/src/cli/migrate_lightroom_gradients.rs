@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab::lightroom::migrate_lightroom_gradients;
+use curvelab_core::lightroom::migrate_lightroom_gradients;
 
 #[derive(Args)]
 pub(super) struct MigrateLightroomGradientsArgs {

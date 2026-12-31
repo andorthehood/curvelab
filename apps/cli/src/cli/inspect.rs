@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab::embedded::read_settings;
+use curvelab_core::embedded::read_settings;
 
 #[derive(Args)]
 pub(super) struct InspectArgs {

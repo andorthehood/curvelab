@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use curvelab::{
+use curvelab_core::{
     embedded::{has_settings, write_settings},
     settings::Settings,
 };

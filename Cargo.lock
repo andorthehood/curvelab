@@ -327,11 +327,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "curvelab"
+name = "curvelab-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "curvelab-core",
+ "image",
+ "tempfile",
+]
+
+[[package]]
+name = "curvelab-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "image",
  "jpeg-encoder",
  "lcms2",

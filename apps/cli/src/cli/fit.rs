@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use clap::Args;
-use curvelab::{
+use clap::{Args, ValueEnum};
+use curvelab_core::{
     color::{ColorTransform, WorkingColorSpace},
     embedded::{has_settings, read_settings, write_settings},
     fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit},
@@ -15,6 +15,28 @@ use curvelab::{
 };
 
 use super::output::{OutputArgs, check_output, publish_jpeg, stage_jpeg};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ColorSpaceArg {
+    #[value(name = "prophoto-rgb")]
+    ProPhotoRgb,
+    AdobeRgb,
+    DisplayP3,
+    Rec2020,
+    LinearSrgb,
+}
+
+impl From<ColorSpaceArg> for WorkingColorSpace {
+    fn from(space: ColorSpaceArg) -> Self {
+        match space {
+            ColorSpaceArg::ProPhotoRgb => Self::ProPhotoRgb,
+            ColorSpaceArg::AdobeRgb => Self::AdobeRgb,
+            ColorSpaceArg::DisplayP3 => Self::DisplayP3,
+            ColorSpaceArg::Rec2020 => Self::Rec2020,
+            ColorSpaceArg::LinearSrgb => Self::LinearSrgb,
+        }
+    }
+}
 
 #[derive(Args)]
 pub(super) struct FitArgs {
@@ -36,7 +58,7 @@ pub(super) struct FitArgs {
     trim: f64,
     /// Working color space for the fitted curves.
     #[arg(long, value_enum, default_value = "prophoto-rgb")]
-    working_color_space: WorkingColorSpace,
+    working_color_space: ColorSpaceArg,
     /// Optimizer sampling downsampling factor (1 uses native resolution, 2 halves both dimensions).
     #[arg(long, default_value_t = DEFAULT_DOWNSAMPLE)]
     downsample: f64,
@@ -101,7 +123,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         max_control_points: args.max_control_points,
         tolerance: args.control_point_tolerance,
         downsample: args.downsample,
-        color_transform: ColorTransform::new(args.working_color_space),
+        color_transform: ColorTransform::new(args.working_color_space.into()),
     };
     let (curves, color_transform) = fit(&scan, &reference, &fit_options)?;
     let mut settings = Settings::new(rotation, crop, color_transform, curves);
@@ -198,7 +220,10 @@ mod tests {
         let Command::Fit(args) = cli.command else {
             panic!("Expected fit command");
         };
-        assert_eq!(args.working_color_space, WorkingColorSpace::ProPhotoRgb);
+        assert_eq!(
+            WorkingColorSpace::from(args.working_color_space),
+            WorkingColorSpace::ProPhotoRgb
+        );
 
         for (name, space) in [
             ("prophoto-rgb", WorkingColorSpace::ProPhotoRgb),
@@ -219,7 +244,7 @@ mod tests {
             let Command::Fit(args) = cli.command else {
                 panic!("Expected fit command");
             };
-            assert_eq!(args.working_color_space, space);
+            assert_eq!(WorkingColorSpace::from(args.working_color_space), space);
         }
 
         assert!(
