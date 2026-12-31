@@ -210,48 +210,98 @@ fn map_channel(
         .collect())
 }
 
-pub(super) fn refine(
-    scan: &Rgb32FImage,
-    reference: &RgbImage,
-    curves: &mut Curves,
-    trim: f64,
-    transform: &PreparedTransform,
-) -> Result<f64> {
-    let (source, target_lab) = sample_rgb_pairs(scan, reference, trim, transform)?;
-    let weights = color_weights(&target_lab);
-    let source: [Vec<f64>; 3] =
-        std::array::from_fn(|channel| source.iter().map(|rgb| rgb[channel]).collect());
-    refine_anchors(curves, &source, transform, |mapped| {
-        score(mapped, &target_lab, &weights, transform)
-    })
+struct Source<const N: usize> {
+    values: [Vec<f64>; N],
+    widths: [f64; N],
 }
 
-pub(super) fn refine_gray(
-    scan: &Rgb32FImage,
-    reference: &RgbImage,
-    curve: &mut Vec<Point>,
-    trim: f64,
-    transform: &PreparedTransform,
-) -> Result<f64> {
-    let (source, target) = sample_pairs(scan, reference, trim, MAX_SAMPLES, |input, output| {
-        (
-            transform.to_working_gray(f64::from(input[0])),
-            srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
+impl<const N: usize> Source<N> {
+    fn new(values: [Vec<f64>; N]) -> Self {
+        let widths = std::array::from_fn(|channel| {
+            let mut sorted = values[channel].clone();
+            sort_values(&mut sorted);
+            quantile(&sorted, 0.995) - quantile(&sorted, 0.005)
+        });
+        Self { values, widths }
+    }
+}
+
+pub(super) struct RgbSamples {
+    source: Source<3>,
+    target_lab: Vec<Rgb>,
+    weights: Vec<f64>,
+}
+
+impl RgbSamples {
+    pub(super) fn new(
+        scan: &Rgb32FImage,
+        reference: &RgbImage,
+        trim: f64,
+        transform: &PreparedTransform,
+    ) -> Result<Self> {
+        let (source, target_lab) = sample_rgb_pairs(scan, reference, trim, transform)?;
+        let weights = color_weights(&target_lab);
+        let source = Source::new(std::array::from_fn(|channel| {
+            source.iter().map(|rgb| rgb[channel]).collect()
+        }));
+        Ok(Self {
+            source,
+            target_lab,
+            weights,
+        })
+    }
+
+    pub(super) fn refine(&self, curves: &mut Curves, transform: &PreparedTransform) -> Result<f64> {
+        refine_anchors(curves, &self.source, transform, |mapped| {
+            score(mapped, &self.target_lab, &self.weights, transform)
+        })
+    }
+}
+
+pub(super) struct GraySamples {
+    source: Source<1>,
+    target: Vec<f64>,
+}
+
+impl GraySamples {
+    pub(super) fn new(
+        scan: &Rgb32FImage,
+        reference: &RgbImage,
+        trim: f64,
+        transform: &PreparedTransform,
+    ) -> Result<Self> {
+        let (source, target) =
+            sample_pairs(scan, reference, trim, MAX_SAMPLES, |input, output| {
+                (
+                    transform.to_working_gray(f64::from(input[0])),
+                    srgb_decode(f64::from(output[0]) / 255.0).cbrt(),
+                )
+            })?;
+        Ok(Self {
+            source: Source::new([source]),
+            target,
+        })
+    }
+
+    pub(super) fn refine(
+        &self,
+        curve: &mut Vec<Point>,
+        transform: &PreparedTransform,
+    ) -> Result<f64> {
+        refine_anchors(
+            std::array::from_mut(curve),
+            &self.source,
+            transform,
+            |mapped| gray_score(mapped, &self.target),
         )
-    })?;
-    refine_anchors(
-        std::array::from_mut(curve),
-        &[source],
-        transform,
-        |mapped| gray_score(mapped, &target),
-    )
+    }
 }
 
 /// Refine the chosen number of curves using coordinate descent, preserving
 /// monotone anchors. RGB uses three independent curves and monochrome one.
 fn refine_anchors<const N: usize>(
     curves: &mut [Vec<Point>; N],
-    source: &[Vec<f64>; N],
+    source: &Source<N>,
     transform: &PreparedTransform,
     score: impl Fn(&[Vec<f64>; N]) -> f64,
 ) -> Result<f64> {
@@ -278,17 +328,12 @@ fn refine_anchors<const N: usize>(
 
     let mut mapped: [Vec<f64>; N] = curves
         .iter()
-        .zip(source)
+        .zip(&source.values)
         .map(|(curve, values)| map_channel(curve, values, transform))
         .collect::<Result<Vec<_>>>()?
         .try_into()
         .expect("One mapped sample list per curve");
     let mut best = score(&mapped);
-    let widths: [f64; N] = std::array::from_fn(|channel| {
-        let mut sorted = source[channel].clone();
-        sort_values(&mut sorted);
-        quantile(&sorted, 0.995) - quantile(&sorted, 0.005)
-    });
     // If the user asked to retain a dense fit, refine a representative
     // subset rather than performing an unbounded coordinate search.
     let movable: [Vec<usize>; N] = std::array::from_fn(|channel| {
@@ -316,7 +361,8 @@ fn refine_anchors<const N: usize>(
                 let channel = (position + N - sweep % N) % N;
                 let curve = &mut curves[channel];
                 for &index in &movable[channel] {
-                    for (axis, step) in [(0, widths[channel] * fraction), (1, vertical_step)] {
+                    for (axis, step) in [(0, source.widths[channel] * fraction), (1, vertical_step)]
+                    {
                         for direction in [-1.0, 1.0] {
                             let (low, high) = if axis == 0 {
                                 let low = if index > 0 {
@@ -349,7 +395,7 @@ fn refine_anchors<const N: usize>(
                                 continue;
                             }
                             curve[index][axis] = candidate;
-                            let values = map_channel(curve, &source[channel], transform)?;
+                            let values = map_channel(curve, &source.values[channel], transform)?;
                             if values == mapped[channel] {
                                 curve[index][axis] = coordinate;
                                 continue;
@@ -546,7 +592,10 @@ mod tests {
                 score(&mapped, &target_lab, &weights, &transform)
             };
             let initial_error = error(&curves);
-            refine(&scan, &target, &mut curves, 0.0, &transform).unwrap();
+            RgbSamples::new(&scan, &target, 0.0, &transform)
+                .unwrap()
+                .refine(&mut curves, &transform)
+                .unwrap();
             assert!(error(&curves) < initial_error);
             for (curve, ascending) in curves.iter().zip(ascending) {
                 assert_eq!(curve.len(), 3);
@@ -589,7 +638,10 @@ mod tests {
                 gray_score(&mapped, &target_lightness)
             };
             let initial_error = error(&curve);
-            refine_gray(&scan, &target, &mut curve, 0.0, &transform).unwrap();
+            GraySamples::new(&scan, &target, 0.0, &transform)
+                .unwrap()
+                .refine(&mut curve, &transform)
+                .unwrap();
             assert!(error(&curve) < initial_error);
             assert_eq!(curve.len(), 3);
             assert!(curve.windows(2).all(|p| p[0][0] < p[1][0]

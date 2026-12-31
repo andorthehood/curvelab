@@ -14,4 +14,5 @@ mod retouch;
 mod saved_patch;
 pub mod scan;
 pub mod settings;
+mod tiff_image;
 mod tiff_xmp;

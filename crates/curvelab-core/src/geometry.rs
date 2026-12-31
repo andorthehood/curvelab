@@ -75,7 +75,7 @@ pub(crate) fn rotation_canvas(
 }
 
 /// Rotate and crop at native scale. Exact, pixel-aligned quadrants need no interpolation.
-pub fn apply_geometry(scan: &Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Result<Rgb32FImage> {
+pub fn apply_geometry(scan: Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Result<Rgb32FImage> {
     validate_geometry(rotation, crop)?;
     let (width, height) = scan.dimensions();
     let (mut matrix, [canvas_width, canvas_height]) = rotation_canvas(width, height, rotation)?;
@@ -116,10 +116,10 @@ pub fn apply_geometry(scan: &Rgb32FImage, rotation: f64, crop: [f64; 4]) -> Resu
         if quadrant == 0 {
             // Copy complete rows when the crop has no rotation.
             if left == 0.0 && top == 0.0 && out_width == width && out_height == height {
-                return Ok(scan.clone());
+                return Ok(scan);
             }
             return Ok(image::imageops::crop_imm(
-                scan,
+                &scan,
                 left as u32,
                 top as u32,
                 out_width,
@@ -235,13 +235,22 @@ mod tests {
     use image::Rgb;
 
     #[test]
+    fn identity_geometry_reuses_the_input_allocation_after_validation() {
+        let scan = Rgb32FImage::new(4, 3);
+        let pixels = scan.as_raw().as_ptr();
+        let full = apply_geometry(scan, 0.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
+        assert_eq!(pixels, full.as_raw().as_ptr());
+        assert!(apply_geometry(full, f64::NAN, [0.0, 0.0, 1.0, 1.0]).is_err());
+    }
+
+    #[test]
     fn right_angle_rotations_and_crops_keep_original_pixels() {
         let scan = Rgb32FImage::from_fn(4, 3, |x, y| Rgb([x as f32, y as f32, 0.0]));
-        let ccw = apply_geometry(&scan, 90.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
+        let ccw = apply_geometry(scan.clone(), 90.0, [0.0, 0.0, 1.0, 1.0]).unwrap();
         assert_eq!(ccw.dimensions(), (3, 4));
         assert_eq!(ccw.get_pixel(0, 0).0, [3.0, 0.0, 0.0]);
         assert_eq!(ccw.get_pixel(2, 3).0, [0.0, 2.0, 0.0]);
-        let crop = apply_geometry(&scan, -90.0, [0.0, 0.25, 1.0, 0.75]).unwrap();
+        let crop = apply_geometry(scan, -90.0, [0.0, 0.25, 1.0, 0.75]).unwrap();
         assert_eq!(crop.dimensions(), (3, 2));
         assert_eq!(crop.get_pixel(2, 1).0, [2.0, 0.0, 0.0]);
     }
@@ -249,7 +258,7 @@ mod tests {
     #[test]
     fn fractional_crop_interpolates_in_pixel_center_coordinates() {
         let scan = Rgb32FImage::from_fn(4, 3, |x, y| Rgb([x as f32, y as f32, 0.0]));
-        let crop = apply_geometry(&scan, 0.0, [0.125, 0.0, 0.875, 1.0]).unwrap();
+        let crop = apply_geometry(scan, 0.0, [0.125, 0.0, 0.875, 1.0]).unwrap();
         assert_eq!(crop.dimensions(), (3, 3));
         for (x, y, pixel) in crop.enumerate_pixels() {
             assert_eq!(pixel.0, [x as f32 + 0.5, y as f32, 0.0]);

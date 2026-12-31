@@ -70,22 +70,15 @@ pub(super) struct FitArgs {
 }
 
 pub(super) fn run(args: FitArgs) -> Result<()> {
-    ensure!(
-        (2..=1024).contains(&args.points),
-        "--points must be between 2 and 1024"
-    );
-    ensure!(
-        args.max_control_points != Some(1),
-        "--max-control-points must be 0 or at least 2"
-    );
-    ensure!(
-        (0.0..0.5).contains(&args.trim),
-        "--trim must be at least 0 and less than 0.5"
-    );
-    ensure!(
-        args.downsample.is_finite() && args.downsample >= 1.0,
-        "--downsample must be finite and at least 1"
-    );
+    let fit_options = FitOptions {
+        points: args.points,
+        trim: args.trim,
+        max_control_points: args.max_control_points,
+        tolerance: args.control_point_tolerance,
+        downsample: args.downsample,
+        color_transform: ColorTransform::new(args.working_color_space.into()),
+    };
+    fit_options.validate()?;
     let output_path = args
         .options
         .output
@@ -111,19 +104,9 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     let scan = if let Some(settings) = existing.as_mut() {
         settings.geometry.rotation = rotation;
         settings.geometry.crop = crop;
-        prepare_scan(&scan, settings, Some(&args.dng))?
-    } else if rotation == 0.0 && crop == [0.0, 0.0, 1.0, 1.0] {
-        scan
+        prepare_scan(scan, settings, Some(&args.dng))?
     } else {
-        apply_geometry(&scan, rotation, crop)?
-    };
-    let fit_options = FitOptions {
-        points: args.points,
-        trim: args.trim,
-        max_control_points: args.max_control_points,
-        tolerance: args.control_point_tolerance,
-        downsample: args.downsample,
-        color_transform: ColorTransform::new(args.working_color_space.into()),
+        apply_geometry(scan, rotation, crop)?
     };
     let (curves, color_transform) = fit(&scan, &reference, &fit_options)?;
     let mut settings = Settings::new(rotation, crop, color_transform, curves);
@@ -346,6 +329,39 @@ mod tests {
                 panic!("Expected fit command");
             };
             assert_eq!(args.downsample, expected);
+        }
+    }
+
+    #[test]
+    fn numeric_options_are_checked_before_loading_images() {
+        for (flag, value, valid) in [
+            ("points", "1", false),
+            ("points", "2", true),
+            ("points", "1024", true),
+            ("points", "1025", false),
+            ("trim", "-0.01", false),
+            ("trim", "0", true),
+            ("trim", "0.499", true),
+            ("trim", "0.5", false),
+            ("trim", "NaN", false),
+            ("max-control-points", "0", true),
+            ("max-control-points", "1", false),
+            ("max-control-points", "2", true),
+            ("downsample", "1", true),
+        ] {
+            let option = format!("--{flag}={value}");
+            let cli =
+                Cli::try_parse_from(["curvelab", "fit", "missing.dng", "missing.jpg", &option])
+                    .unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command")
+            };
+            let error = run(args).unwrap_err().to_string();
+            assert_eq!(
+                error.starts_with(&format!("--{flag} ")),
+                !valid,
+                "{option}: {error}"
+            );
         }
     }
 

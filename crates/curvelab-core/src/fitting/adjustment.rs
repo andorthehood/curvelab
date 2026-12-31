@@ -2,8 +2,7 @@
 
 use super::{Curves, Rgb, optimize};
 use crate::{
-    bezier::PreparedBezier,
-    color::{ColorTransform, oklab, srgb_to_oklab},
+    color::{ColorTransform, PreparedRgb, oklab, srgb_to_oklab},
     settings::CurveSet,
 };
 use anyhow::{Result, ensure};
@@ -316,22 +315,17 @@ impl Samples {
     fn deltas(&self, state: &State) -> Option<Vec<Rgb>> {
         // prepare() validates the input adjustment and retains the standard
         // output inverse. Invalid trial matrices or curves are discarded.
-        let transform = state.transform.prepare().ok()?;
-        let curves = [
-            PreparedBezier::new(&state.curves[0]).ok()?,
-            PreparedBezier::new(&state.curves[1]).ok()?,
-            PreparedBezier::new(&state.curves[2]).ok()?,
-        ];
+        let curves = PreparedRgb::new(
+            state.transform.prepare().ok()?,
+            state.curves.each_ref().map(Vec::as_slice),
+        )
+        .ok()?;
         let delta: Vec<_> = self
             .source
             .iter()
             .zip(&self.target)
             .map(|(&source, &target)| {
-                let working = transform.to_working_rgb(source);
-                let mapped =
-                    std::array::from_fn(|channel| curves[channel].evaluate(working[channel]));
-                let actual =
-                    oklab(transform.from_working_linear_rgb(mapped)).map(|value| value * 100.0);
+                let actual = oklab(curves.linear_srgb(source)).map(|value| value * 100.0);
                 std::array::from_fn(|i| actual[i] - target[i])
             })
             .collect();
@@ -600,6 +594,7 @@ pub(super) fn candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bezier::PreparedBezier;
     use image::Rgb as Pixel;
 
     #[test]
@@ -664,11 +659,21 @@ mod tests {
             Pixel(
                 prepared
                     .from_working_rgb(mapped)
-                    .map(|v| (v * 255.0).round() as u8),
+                    .map(|v| (v * 255.0).round_ties_even() as u8),
             )
         });
         let [red, green, blue] = points.clone();
         let curves = CurveSet::rgb(red, green, blue);
+        let settings = crate::settings::Settings::new(
+            0.0,
+            [0.0, 0.0, 1.0, 1.0],
+            desired.clone(),
+            curves.clone(),
+        );
+        assert_eq!(
+            crate::renderer::render_curves(&scan, &settings).unwrap(),
+            reference
+        );
         let error = |transform: &ColorTransform, curves: Curves| {
             let transform = transform.prepare().unwrap();
             let curves = curves

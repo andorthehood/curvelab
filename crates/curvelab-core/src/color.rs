@@ -1,5 +1,6 @@
 //! Named working-space transforms from normalized linear scanner RGB.
 
+use crate::bezier::PreparedBezier;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,39 @@ pub struct PreparedTransform {
     reference_matrix: Matrix,
     output_matrix: Matrix,
     working_color_space: WorkingColorSpace,
+}
+
+/// Evaluate all three curves through the standard output conversion.
+pub(crate) struct PreparedRgb {
+    transform: PreparedTransform,
+    curves: [PreparedBezier; 3],
+}
+
+impl PreparedRgb {
+    pub(crate) fn new(
+        transform: PreparedTransform,
+        [red, green, blue]: [&[[f64; 2]]; 3],
+    ) -> Result<Self> {
+        Ok(Self {
+            transform,
+            curves: [
+                PreparedBezier::new(red)?,
+                PreparedBezier::new(green)?,
+                PreparedBezier::new(blue)?,
+            ],
+        })
+    }
+
+    pub(crate) fn linear_srgb(&self, source: [f64; 3]) -> [f64; 3] {
+        let working = self.transform.to_working_rgb(source);
+        let mapped = std::array::from_fn(|channel| self.curves[channel].evaluate(working[channel]));
+        self.transform.from_working_linear_rgb(mapped)
+    }
+
+    pub(crate) fn srgb8(&self, source: [f64; 3]) -> [u8; 3] {
+        self.linear_srgb(source)
+            .map(|value| (srgb_encode(value) * 255.0).round_ties_even() as u8)
+    }
 }
 
 impl PreparedTransform {

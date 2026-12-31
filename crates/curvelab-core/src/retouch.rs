@@ -9,6 +9,7 @@ use crate::{
     heal::heal_patch,
     saved_patch::apply_saved_patch,
     settings::{RetouchMask, RetouchMode, RetouchOperation, RetouchSpot},
+    tiff_xmp::BigTableReader,
 };
 
 /// Sample within the image edges, interpolating between pixel centers.
@@ -219,15 +220,22 @@ pub(crate) fn apply_retouches(
         scan.width() > 0 && scan.height() > 0,
         "Invalid input image dimensions"
     );
+    let mut reader = None;
     for (index, operation) in operations.iter().enumerate() {
         match operation {
             RetouchOperation::Clone(spot) => apply_spot(scan, spot, RetouchMode::Clone),
             RetouchOperation::Heal(spot) => apply_spot(scan, spot, RetouchMode::Heal),
-            RetouchOperation::Patch(patch) => apply_saved_patch(
-                scan,
-                source_dng.context("Saved patch retouch requires the source DNG")?,
-                patch,
-            ),
+            RetouchOperation::Patch(patch) => {
+                let reader = match &mut reader {
+                    Some(reader) => reader,
+                    None => {
+                        let path =
+                            source_dng.context("Saved patch retouch requires the source DNG")?;
+                        reader.insert(BigTableReader::open(path)?)
+                    }
+                };
+                apply_saved_patch(scan, reader, patch)
+            }
         }
         .with_context(|| format!("Failed to apply retouch operation {}", index + 1))?;
     }

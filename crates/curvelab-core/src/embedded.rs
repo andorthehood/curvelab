@@ -3,19 +3,24 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, Metadata, OpenOptions},
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+#[cfg(not(unix))]
+use std::io::Seek;
 
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
-use tempfile::Builder;
+use tempfile::{Builder, TempPath};
 
 use crate::{
     color::ColorTransform,
     saved_patch::validate_saved_patch,
     scan::decoded_dimensions,
     settings::{CurveSet, PatchMask, RetouchOperation, Settings},
-    tiff_xmp::{merge_bigtable_blocks, read_bigtable_blocks, read_packet, write_packet},
+    tiff_xmp::{
+        BigTableReader, merge_bigtable_blocks, read_packet, read_packet_from, write_packet,
+    },
 };
 
 pub const NAMESPACE: &str = "https://github.com/andorthehood/curvelab/ns/1.0/";
@@ -273,7 +278,10 @@ fn description(json: &str) -> String {
 
 fn patch_xml(xml: &str, json: &str, replace: bool) -> Result<String> {
     let doc = parse_xml(xml)?;
-    let rdf = rdf_root(&doc)?;
+    patch_rdf(xml, rdf_root(&doc)?, json, replace)
+}
+
+fn patch_rdf(xml: &str, rdf: Node<'_, '_>, json: &str, replace: bool) -> Result<String> {
     let mut updated = xml.to_owned();
     if let Some(property) = find_property(rdf)? {
         ensure!(
@@ -439,7 +447,7 @@ pub fn copy_settings(
         let bytes = if references.is_empty() {
             Vec::new()
         } else {
-            read_bigtable_blocks(&source, &references)?
+            BigTableReader::open(&source)?.read_blocks(&references)?
         };
         digests.into_iter().zip(bytes).collect::<Vec<_>>()
     } else {
@@ -485,15 +493,17 @@ pub fn copy_settings(
 
         let mut blocks_changed = false;
         if !blocks.is_empty() {
+            let snapshot = snapshot.private_copy()?;
             blocks_changed = merge_bigtable_blocks(snapshot, &blocks)?;
             let [width, height] = decoded_dimensions(snapshot)?;
+            let mut reader = BigTableReader::open(snapshot)?;
             for operation in &settings.retouches {
                 if let RetouchOperation::Patch(patch) = operation {
                     ensure!(
                         patch.target[2] <= width && patch.target[3] <= height,
                         "Saved patch target extends beyond the destination image"
                     );
-                    validate_saved_patch(snapshot, patch)?;
+                    validate_saved_patch(&mut reader, patch)?;
                 }
             }
         }
@@ -519,7 +529,7 @@ fn default_settings() -> Settings {
 /// snapshot. Returning false from the callback leaves the original intact.
 pub(crate) fn update_settings_from_xmp(
     path: &Path,
-    edit: impl FnOnce(&Path, Node<'_, '_>, &mut Settings) -> Result<bool>,
+    edit: impl FnOnce(&mut File, Node<'_, '_>, &mut Settings) -> Result<bool>,
 ) -> Result<bool> {
     rewrite_settings_packet(path, |snapshot, packet| {
         let packet = packet.context("DNG does not contain CurveLab settings; run fit first")?;
@@ -528,21 +538,71 @@ pub(crate) fn update_settings_from_xmp(
         let rdf = rdf_root(&doc)?;
         let mut settings = settings_from_rdf(rdf)
             .context("Migration requires current CurveLab settings; run fit first (use --force to replace older settings)")?;
-        if !edit(snapshot, rdf, &mut settings)? {
+        if !edit(&mut snapshot.source, rdf, &mut settings)? {
             return Ok(None);
         }
         let json = settings.to_json()?;
-        let updated = pad_packet(patch_xml(&xml, &json, true)?, encoding, packet.len())?;
+        let updated = pad_packet(patch_rdf(&xml, rdf, &json, true)?, encoding, packet.len())?;
         Ok(Some((updated, settings)))
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static COPY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct LockedDng {
+    path: PathBuf,
+    source: File,
+    before: Metadata,
+    copy: Option<TempPath>,
+}
+
+impl LockedDng {
+    fn check_snapshot(&self) -> Result<()> {
+        ensure!(
+            same_snapshot(&self.before, &self.source.metadata()?)?
+                && same_snapshot(&self.before, &fs::metadata(&self.path)?)?,
+            "DNG changed during update"
+        );
+        Ok(())
+    }
+
+    /// Only create the private copy when a write is needed. Copying settings
+    /// with binary patches may need to stage those blocks during preparation.
+    fn private_copy(&mut self) -> Result<&Path> {
+        if self.copy.is_none() {
+            self.check_snapshot()?;
+            let parent = self.path.parent().context("DNG has no parent directory")?;
+            let temp = Builder::new()
+                .prefix(".curvelab-")
+                .suffix(".dng")
+                .tempfile_in(parent)?;
+            #[cfg(test)]
+            COPY_ATTEMPTS.set(COPY_ATTEMPTS.get() + 1);
+            #[cfg(unix)]
+            let count =
+                fs::copy(&self.path, temp.path()).context("Could not copy DNG for safe update")?;
+            // Windows locks can prevent reading through a separate handle.
+            #[cfg(not(unix))]
+            let count = {
+                self.source.rewind()?;
+                std::io::copy(&mut self.source, &mut temp.as_file())
+                    .context("Could not copy DNG for safe update")?
+            };
+            ensure!(count == self.before.len(), "DNG changed while being copied");
+            self.copy = Some(temp.into_temp_path());
+        }
+        Ok(self.copy.as_deref().unwrap())
+    }
+}
+
 fn rewrite_settings_packet(
     path: &Path,
-    prepare: impl FnOnce(&Path, Option<&[u8]>) -> Result<Option<(Vec<u8>, Settings)>>,
+    prepare: impl FnOnce(&mut LockedDng, Option<&[u8]>) -> Result<Option<(Vec<u8>, Settings)>>,
 ) -> Result<bool> {
     let path = path.canonicalize().context("Could not resolve DNG path")?;
-    let parent = path.parent().context("DNG has no parent directory")?;
     let source = OpenOptions::new()
         .read(true)
         .write(true)
@@ -551,61 +611,54 @@ fn rewrite_settings_packet(
     source.try_lock().context("Could not lock DNG for update")?;
     let before = source.metadata()?;
     ensure!(before.is_file(), "Expected a regular DNG file");
-    ensure!(
-        same_snapshot(&before, &fs::metadata(&path)?)?,
-        "DNG changed during update"
-    );
-
-    let temp = Builder::new()
-        .prefix(".curvelab-")
-        .suffix(".dng")
-        .tempfile_in(parent)?;
-    #[cfg(unix)]
-    let count = fs::copy(&path, temp.path()).context("Could not copy DNG for safe update")?;
-    // Windows file locks can prohibit reads through a separate file handle.
-    #[cfg(not(unix))]
-    let count = std::io::copy(&mut &source, &mut temp.as_file())
-        .context("Could not copy DNG for safe update")?;
-    let temp_path = temp.into_temp_path();
-    ensure!(count == before.len(), "DNG changed while being copied");
-
-    let packet = read_packet(&temp_path)?;
-    let Some((updated, settings)) = prepare(&temp_path, packet.as_deref())? else {
-        ensure!(
-            same_snapshot(&before, &source.metadata()?)?
-                && same_snapshot(&before, &fs::metadata(&path)?)?,
-            "DNG changed during update"
-        );
+    let mut snapshot = LockedDng {
+        path,
+        source,
+        before,
+        copy: None,
+    };
+    snapshot.check_snapshot()?;
+    let packet = read_packet_from(&mut snapshot.source)?;
+    let plan = prepare(&mut snapshot, packet.as_deref());
+    snapshot.check_snapshot()?;
+    let Some((updated, settings)) = plan? else {
         return Ok(false);
     };
-    write_packet(&temp_path, &updated)?;
+    let temp_path = snapshot.private_copy()?;
+    write_packet(temp_path, &updated)?;
     ensure!(
-        read_settings(&temp_path)? == settings,
+        read_settings(temp_path)? == settings,
         "Embedded settings failed verification"
     );
-    let updated_file = OpenOptions::new().write(true).open(&temp_path)?;
-    updated_file.set_permissions(before.permissions())?;
+    let updated_file = OpenOptions::new().write(true).open(temp_path)?;
+    updated_file.set_permissions(snapshot.before.permissions())?;
     updated_file.sync_all()?;
     drop(updated_file);
-    ensure!(
-        same_snapshot(&before, &source.metadata()?)?
-            && same_snapshot(&before, &fs::metadata(&path)?)?,
-        "DNG changed during update"
-    );
-    temp_path
-        .persist(&path)
+    snapshot.check_snapshot()?;
+    snapshot
+        .copy
+        .take()
+        .unwrap()
+        .persist(&snapshot.path)
         .context("Could not atomically replace DNG")?;
     #[cfg(unix)]
-    File::open(parent)?
-        .sync_all()
-        .context("DNG replaced, but its directory could not be synchronized")?;
+    File::open(
+        snapshot
+            .path
+            .parent()
+            .context("DNG has no parent directory")?,
+    )?
+    .sync_all()
+    .context("DNG replaced, but its directory could not be synchronized")?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{color::ColorTransform, scan::load_dng, settings::CurveSet};
+    use crate::{
+        color::ColorTransform, scan::load_dng, settings::CurveSet, tiff_xmp::read_bigtable_blocks,
+    };
     use rawler::formats::tiff::{Value, writer::TiffWriter};
 
     fn fixture(path: &Path, xmp: Option<&[u8]>) {
@@ -645,6 +698,44 @@ mod tests {
         )
     }
 
+    fn migration_settings() -> Settings {
+        let mut settings = settings(1.0);
+        let transform = &mut settings.color.transform;
+        transform.working_color_space = crate::color::WorkingColorSpace::AdobeRgb;
+        transform.input_adjustment_matrix = [[0.9, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        settings
+    }
+
+    fn assert_no_copy(path: &Path, migrate: impl FnOnce()) {
+        let before = fs::metadata(path).unwrap();
+        let data = fs::read(path).unwrap();
+        let pixels = load_dng(path).unwrap();
+        let copies = COPY_ATTEMPTS.get();
+        migrate();
+        assert_eq!(COPY_ATTEMPTS.get(), copies);
+        let after = fs::metadata(path).unwrap();
+        assert!(same_snapshot(&before, &after).unwrap());
+        assert_eq!(before.permissions(), after.permissions());
+        assert_eq!(data, fs::read(path).unwrap());
+        assert_eq!(pixels, load_dng(path).unwrap());
+    }
+
+    #[test]
+    fn rejects_changes_during_no_op_preparation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input.dng");
+        fixture(&path, None);
+        write_settings(&path, &settings(1.0), false).unwrap();
+        let copies = COPY_ATTEMPTS.get();
+        let error = update_settings_from_xmp(&path, |source, _, _| {
+            source.set_len(source.metadata()?.len() + 1)?;
+            Ok(false)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("DNG changed during update"));
+        assert_eq!(copies, COPY_ATTEMPTS.get());
+    }
+
     #[test]
     fn copying_retouches_carries_referenced_blocks_and_keeps_raw_pixels() {
         use crate::saved_patch::fixture as patch_fixture;
@@ -680,7 +771,7 @@ mod tests {
             read_bigtable_blocks(&destination, &references).unwrap(),
             blocks
         );
-        validate_saved_patch(&destination, &patch).unwrap();
+        validate_saved_patch(&mut BigTableReader::open(&destination).unwrap(), &patch).unwrap();
         assert_eq!(load_dng(&destination).unwrap(), original_pixels);
         assert_eq!(fs::read(source.path()).unwrap(), source_bytes);
 
@@ -765,7 +856,7 @@ mod tests {
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
 
-        let mut expected = settings(1.0);
+        let mut expected = migration_settings();
         write_settings(&path, &expected, false).unwrap();
         expected
             .retouches
@@ -785,9 +876,11 @@ mod tests {
         assert_eq!(result.skipped_other, 1);
         assert_eq!(read_settings(&path).unwrap(), expected);
         assert_eq!(load_dng(&path).unwrap(), raw_pixels);
-        let migrated = fs::read(&path).unwrap();
-        assert!(!migrate_lightroom_retouching(&path, false).unwrap().updated);
-        assert_eq!(fs::read(&path).unwrap(), migrated);
+        assert_no_copy(&path, || {
+            for force in [false, true] {
+                assert!(!migrate_lightroom_retouching(&path, force).unwrap().updated);
+            }
+        });
 
         let mut manual = expected.clone();
         let RetouchOperation::Clone(spot) = &mut manual.retouches[0] else {
@@ -808,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_without_lightroom_retouching_preserves_manual_spots_even_when_forced() {
+    fn empty_migrations_preserve_manual_edits_even_when_forced() {
         use crate::{
             lightroom::migrate_lightroom_retouching,
             settings::{RetouchMask, RetouchOperation, RetouchSpot},
@@ -817,7 +910,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
         fixture(&path, None);
-        let mut expected = settings(1.0);
+        let mut expected = migration_settings();
         let spot = RetouchSpot {
             source: [0.75, 0.5],
             mask: RetouchMask::Ellipse {
@@ -831,13 +924,27 @@ mod tests {
             .retouches
             .push(RetouchOperation::Clone(spot.clone()));
         expected.retouches.push(RetouchOperation::Heal(spot));
+        expected.gradients.push(crate::settings::Gradient {
+            mask: crate::settings::GradientMask::Linear {
+                zero: [0.8, 0.5],
+                full: [-0.1, 0.5],
+            },
+            exposure_stops: 0.5,
+        });
         write_settings(&path, &expected, false).unwrap();
-        let before = fs::read(&path).unwrap();
-        let result = migrate_lightroom_retouching(&path, true).unwrap();
-        assert_eq!(result.imported_clones, 0);
-        assert_eq!(result.imported_heals, 0);
-        assert!(!result.updated);
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_no_copy(&path, || {
+            for force in [false, true] {
+                let result = migrate_lightroom_retouching(&path, force).unwrap();
+                assert_eq!(result.imported_clones, 0);
+                assert_eq!(result.imported_heals, 0);
+                assert!(!result.updated);
+                assert!(
+                    !crate::lightroom::migrate_lightroom_gradients(&path, force)
+                        .unwrap()
+                        .updated
+                );
+            }
+        });
     }
 
     #[test]
@@ -862,7 +969,7 @@ mod tests {
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
 
-        let mut expected = settings(1.0);
+        let mut expected = migration_settings();
         // A differing manual heal is already present. The existing list
         // must not change until the replacement decision has succeeded.
         let manual_heal = RetouchSpot {
@@ -915,9 +1022,11 @@ mod tests {
         assert_eq!(result.imported_heals, 2);
         assert_eq!(result.skipped_other, 1);
         assert_eq!(read_settings(&path).unwrap(), expected);
-        let migrated = fs::read(&path).unwrap();
-        assert!(!migrate_lightroom_retouching(&path, false).unwrap().updated);
-        assert_eq!(fs::read(&path).unwrap(), migrated);
+        assert_no_copy(&path, || {
+            for force in [false, true] {
+                assert!(!migrate_lightroom_retouching(&path, force).unwrap().updated);
+            }
+        });
 
         let mut manual = expected.clone();
         manual.retouches.swap(0, 1);
@@ -958,7 +1067,7 @@ mod tests {
         let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
         write_packet(path, xmp.as_bytes()).unwrap();
         let raw_pixels = load_dng(path).unwrap();
-        let mut expected = settings(1.0);
+        let mut expected = migration_settings();
         write_settings(path, &expected, false).unwrap();
         expected.retouches = vec![
             RetouchOperation::Patch(patch.clone()),
@@ -972,15 +1081,34 @@ mod tests {
                 ..patch.clone()
             }),
         ];
+        let copies = COPY_ATTEMPTS.get();
         let result = migrate_lightroom_retouching(path, false).unwrap();
+        assert_eq!(COPY_ATTEMPTS.get(), copies + 1);
         assert!(result.updated);
         assert_eq!(result.imported_patches, 2);
         assert_eq!(read_settings(path).unwrap(), expected);
         assert_eq!(load_dng(path).unwrap(), raw_pixels);
         assert_eq!(read_bigtable_blocks(path, &references).unwrap(), blocks);
-        let migrated = fs::read(path).unwrap();
-        assert!(!migrate_lightroom_retouching(path, false).unwrap().updated);
-        assert_eq!(fs::read(path).unwrap(), migrated);
+        assert_no_copy(path, || {
+            for force in [false, true] {
+                assert!(!migrate_lightroom_retouching(path, force).unwrap().updated);
+            }
+        });
+
+        // Corrupt the referenced RGB block while keeping both lists identical.
+        let mut corrupted = fs::read(path).unwrap();
+        let start = corrupted
+            .windows(blocks[0].len())
+            .position(|bytes| bytes == blocks[0])
+            .unwrap();
+        corrupted[start..start + 4].fill(0);
+        fs::write(path, &corrupted).unwrap();
+        assert_no_copy(path, || {
+            let error = migrate_lightroom_retouching(path, false).unwrap_err();
+            assert!(format!("{error:#}").contains("Invalid saved RGB patch"));
+        });
+        corrupted[start..start + 4].copy_from_slice(&blocks[0][..4]);
+        fs::write(path, &corrupted).unwrap();
 
         let (_, text) = Encoding::decode(&read_packet(path).unwrap().unwrap()).unwrap();
         assert!(text.contains(&adobe));
@@ -1012,7 +1140,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
 
         let raw_pixels = load_dng(&path).unwrap();
-        let mut expected = settings(1.0);
+        let mut expected = migration_settings();
         expected
             .retouches
             .push(RetouchOperation::Clone(RetouchSpot {
@@ -1038,9 +1166,11 @@ mod tests {
         assert_eq!(result.imported_radial, 0);
         assert_eq!(read_settings(&path).unwrap(), expected);
         assert_eq!(load_dng(&path).unwrap(), raw_pixels);
-        let migrated = fs::read(&path).unwrap();
-        assert!(!migrate_lightroom_gradients(&path, false).unwrap().updated);
-        assert_eq!(fs::read(&path).unwrap(), migrated);
+        assert_no_copy(&path, || {
+            for force in [false, true] {
+                assert!(!migrate_lightroom_gradients(&path, force).unwrap().updated);
+            }
+        });
 
         let mut manual = expected.clone();
         manual.gradients[0].exposure_stops = 0.8;

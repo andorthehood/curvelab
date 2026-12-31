@@ -1,41 +1,39 @@
 //! Decode stored linear DNG samples without camera color profiles or development edits.
-use std::path::Path;
+use std::{
+    fs::File,
+    io::{Read, Seek},
+    path::Path,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use image::Rgb32FImage;
 use rawler::{
-    RawImageData,
-    decoders::plain_image_from_ifd,
     formats::tiff::{Entry, IFD, Value},
     rawsource::RawSource,
 };
 use rayon::prelude::*;
+
+use crate::tiff_image::{
+    BITS, HEIGHT, LINEARIZATION, PHOTOMETRIC, PLANAR, SAMPLE_FORMAT, SAMPLES, STRIP_BYTE_COUNTS,
+    STRIP_OFFSETS, TILE_BYTE_COUNTS, TILE_OFFSETS, WIDTH, decode_unsigned, integer, integers,
+    normalize_storage, storage_values,
+};
 
 const BLACK_IS_ZERO: u32 = 1;
 const RGB: u32 = 2;
 const CFA: u32 = 32803;
 const LINEAR_RAW: u32 = 34892;
 const SUBFILE_TYPE: u16 = 254;
-const WIDTH: u16 = 256;
-const HEIGHT: u16 = 257;
-const BITS: u16 = 258;
-const PHOTOMETRIC: u16 = 262;
-const SAMPLES: u16 = 277;
-const PLANAR: u16 = 284;
-const SAMPLE_FORMAT: u16 = 339;
+
 const SUB_IFDS: u16 = 330;
 const EXTRA_SAMPLES: u16 = 338;
 const PLANE_COLOR: u16 = 50710;
-const LINEARIZATION: u16 = 50712;
+
 const BLACK_LEVEL: u16 = 50714;
 const BLACK_DELTA_H: u16 = 50715;
 const BLACK_DELTA_V: u16 = 50716;
 const WHITE_LEVEL: u16 = 50717;
 const ACTIVE_AREA: u16 = 50829;
-
-fn integer(ifd: &IFD, tag: u16) -> Option<u32> {
-    ifd.get_entry(tag)?.get_u32(0).ok().flatten()
-}
 
 fn numbers(ifd: &IFD, tag: u16) -> Result<Option<Vec<f32>>> {
     ifd.get_entry(tag)
@@ -47,22 +45,6 @@ fn numbers(ifd: &IFD, tag: u16) -> Result<Option<Vec<f32>>> {
                         .ok()
                         .flatten()
                         .filter(|value| value.is_finite())
-                        .ok_or_else(|| anyhow!("Invalid DNG encoding tag {tag}"))
-                })
-                .collect()
-        })
-        .transpose()
-}
-
-fn integers(ifd: &IFD, tag: u16) -> Result<Option<Vec<u32>>> {
-    ifd.get_entry(tag)
-        .map(|entry| {
-            (0..entry.count() as usize)
-                .map(|index| {
-                    entry
-                        .get_u32(index)
-                        .ok()
-                        .flatten()
                         .ok_or_else(|| anyhow!("Invalid DNG encoding tag {tag}"))
                 })
                 .collect()
@@ -212,19 +194,15 @@ fn decode_samples(
 ) -> Result<Vec<u16>> {
     // Apply linearization ourselves so every sample gets its exact table value.
     raw.entries.remove(&LINEARIZATION);
-    // TIFF permits SHORT and LONG strip/tile offsets and byte counts.
-    for tag in [273, 279, 324, 325] {
-        if let Some(values) = integers(raw, tag)? {
-            ensure!(!values.is_empty(), "Empty DNG strip or tile table");
-            replace_tag(raw, tag, Value::Long(values));
-        }
+    for tag in [
+        STRIP_OFFSETS,
+        STRIP_BYTE_COUNTS,
+        TILE_OFFSETS,
+        TILE_BYTE_COUNTS,
+    ] {
+        normalize_storage(raw, tag)?;
     }
-    let decode = |ifd: &IFD| -> Result<Vec<u16>> {
-        match plain_image_from_ifd(ifd, source).context("Cannot decode DNG samples")? {
-            RawImageData::Integer(data) => Ok(data),
-            _ => bail!("Expected unsigned integer DNG samples"),
-        }
-    };
+    let decode = |ifd: &IFD| decode_unsigned(ifd, source).context("Cannot decode DNG samples");
     match integer(raw, PLANAR).unwrap_or(1) {
         1 => {
             let data = decode(raw)?;
@@ -233,23 +211,24 @@ fn decode_samples(
         }
         2 => {
             // Decode each separate plane through the same strip/tile decoder.
-            let tags = if raw.has_entry(324u16) {
-                [324, 325]
+            let tags = if raw.has_entry(TILE_OFFSETS) {
+                [TILE_OFFSETS, TILE_BYTE_COUNTS]
             } else {
-                [273, 279]
+                [STRIP_OFFSETS, STRIP_BYTE_COUNTS]
             };
+            let offsets = storage_values(raw, tags[0]).context("Missing planar sample offsets")?;
+            let sizes = storage_values(raw, tags[1]).context("Missing planar sample offsets")?;
+            ensure!(
+                offsets.len() == sizes.len() && offsets.len().is_multiple_of(count),
+                "Invalid planar sample offsets"
+            );
+            let length = offsets.len() / count;
             let mut plane = raw.clone();
             replace_tag(&mut plane, SAMPLES, Value::Short(vec![1]));
             replace_tag(&mut plane, PLANAR, Value::Short(vec![1]));
             let mut interleaved = vec![0; pixels * count];
             for channel in 0..count {
-                for tag in tags {
-                    let values = integers(raw, tag)?.context("Missing planar sample offsets")?;
-                    ensure!(
-                        values.len().is_multiple_of(count),
-                        "Invalid planar sample offsets"
-                    );
-                    let length = values.len() / count;
+                for (tag, values) in tags.into_iter().zip([offsets, sizes]) {
                     replace_tag(
                         &mut plane,
                         tag,
@@ -274,8 +253,8 @@ pub fn load_dng(path: &Path) -> Result<Rgb32FImage> {
     decode_source(&source)
 }
 
-fn raw_directory(source: &RawSource) -> Result<IFD> {
-    let root = IFD::new_root_with_correction(&mut source.reader(), 0, 0, 0, 0, &[SUB_IFDS])
+fn raw_directory(reader: &mut (impl Read + Seek)) -> Result<IFD> {
+    let root = IFD::new_root_with_correction(reader, 0, 0, 0, 0, &[SUB_IFDS])
         .context("Cannot read DNG TIFF directories")?;
     largest_raw(&root)
 }
@@ -295,8 +274,11 @@ fn active_area(raw: &IFD, width: u32, height: u32) -> Result<[u32; 4]> {
 
 /// Dimensions of the uncropped decoded image canvas, without decoding samples.
 pub(crate) fn decoded_dimensions(path: &Path) -> Result<[u32; 2]> {
-    let source = RawSource::new(path)?;
-    let raw = raw_directory(&source)?;
+    decoded_dimensions_from(&mut File::open(path)?)
+}
+
+pub(crate) fn decoded_dimensions_from(file: &mut File) -> Result<[u32; 2]> {
+    let raw = raw_directory(file)?;
     let width = integer(&raw, WIDTH).context("Missing DNG image width")?;
     let height = integer(&raw, HEIGHT).context("Missing DNG image height")?;
     let [top, left, bottom, right] = active_area(&raw, width, height)?;
@@ -304,7 +286,7 @@ pub(crate) fn decoded_dimensions(path: &Path) -> Result<[u32; 2]> {
 }
 
 fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
-    let mut raw = raw_directory(source)?;
+    let mut raw = raw_directory(&mut source.reader())?;
     ensure!(
         integer(&raw, PHOTOMETRIC) != Some(CFA),
         "Camera mosaic DNGs require demosaicing; expected linear RGB or monochrome data"
@@ -376,6 +358,7 @@ fn decode_source(source: &RawSource) -> Result<Rgb32FImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tiff_image::{COMPRESSION, ROWS_PER_STRIP};
     use rawler::formats::tiff::writer::TiffWriter;
     use std::io::Cursor;
 
@@ -394,18 +377,54 @@ mod tests {
         );
         ifd.add_value(HEIGHT, Value::Long(vec![1]));
         ifd.add_value(BITS, Value::Short(vec![16; usize::from(count)]));
-        ifd.add_value(259u16, Value::Short(vec![1]));
+        ifd.add_value(COMPRESSION, Value::Short(vec![1]));
         ifd.add_value(PHOTOMETRIC, Value::Short(vec![photometric as u16]));
-        ifd.add_value(273u16, Value::Long(vec![offset]));
+        ifd.add_value(STRIP_OFFSETS, Value::Long(vec![offset]));
         ifd.add_value(274u16, Value::Short(vec![6])); // Ignore stored orientation.
         ifd.add_value(SAMPLES, Value::Short(vec![count]));
-        ifd.add_value(278u16, Value::Long(vec![1]));
-        ifd.add_value(279u16, Value::Long(vec![data.len() as u32]));
+        ifd.add_value(ROWS_PER_STRIP, Value::Long(vec![1]));
+        ifd.add_value(STRIP_BYTE_COUNTS, Value::Long(vec![data.len() as u32]));
         ifd.add_value(PLANAR, Value::Short(vec![1]));
         writer.build(ifd).unwrap();
 
         let source = RawSource::new_from_slice(bytes.get_ref());
         decode_source(&source).unwrap()
+    }
+
+    #[test]
+    fn planar_short_tables_decode_in_channel_order_and_reject_mismatched_counts() {
+        let samples = [0u16, 1, 200, 201, 65000, 65535];
+        let mut bytes = Cursor::new(Vec::new());
+        let mut writer = TiffWriter::new(&mut bytes).unwrap();
+        let data = samples
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let offset = writer.write_data(&data).unwrap() as u16;
+        let mut ifd = writer.new_directory();
+        ifd.add_value(WIDTH, Value::Long(vec![2]));
+        ifd.add_value(HEIGHT, Value::Long(vec![1]));
+        ifd.add_value(BITS, Value::Short(vec![16; 3]));
+        ifd.add_value(PHOTOMETRIC, Value::Short(vec![2]));
+        ifd.add_value(
+            STRIP_OFFSETS,
+            Value::Short(vec![offset, offset + 4, offset + 8]),
+        );
+        ifd.add_value(STRIP_BYTE_COUNTS, Value::Short(vec![4; 3]));
+        ifd.add_value(SAMPLES, Value::Short(vec![3]));
+        ifd.add_value(ROWS_PER_STRIP, Value::Long(vec![1]));
+        ifd.add_value(PLANAR, Value::Short(vec![2]));
+        writer.build(ifd).unwrap();
+
+        let source = RawSource::new_from_slice(bytes.get_ref());
+        let image = decode_source(&source).unwrap();
+        assert_eq!(
+            image.as_raw(),
+            &[0u16, 200, 65000, 1, 201, 65535].map(|sample| sample as f32 / 65535.0)
+        );
+        let mut raw = raw_directory(&mut source.reader()).unwrap();
+        replace_tag(&mut raw, STRIP_BYTE_COUNTS, Value::Long(vec![4; 6]));
+        assert!(decode_samples(&mut raw, &source, 3, 2).is_err());
     }
 
     #[test]
