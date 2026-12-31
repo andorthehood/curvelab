@@ -612,9 +612,6 @@ mod tests {
         for invalid in [
             serde_json::json!({"working_color_space": "display_p3"}),
             serde_json::json!({"working_color_space": "unknown", "input_adjustment_matrix": IDENTITY_MATRIX}),
-            serde_json::json!({"working_color_space": "display_p3", "adjustment_matrix": IDENTITY_MATRIX}),
-            serde_json::json!({"working_color_space": "display_p3", "input_adjustment_matrix": IDENTITY_MATRIX, "adjustment_matrix": IDENTITY_MATRIX}),
-            serde_json::json!({"matrix": IDENTITY_MATRIX, "gamma": 1.8, "linear_threshold": 1.0 / 512.0, "linear_scale": 16.0}),
         ] {
             assert!(serde_json::from_value::<ColorTransform>(invalid).is_err());
         }

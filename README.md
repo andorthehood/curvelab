@@ -96,7 +96,7 @@ Selecting `retouches` also transfers any referenced saved-patch image and alpha-
 
 After fitting a DNG, run `curvelab migrate-lightroom-retouching input.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies operations.
 
-The current version 1 settings require `retouches` and `gradients` arrays. Use `fit --force` to regenerate older embedded settings if necessary. Fitting creates empty edit lists by default. Use `fit --force --preserve-edits` to refit with the current embedded edits.
+The current version 1 settings require `retouches` and `gradients` arrays. Fitting creates empty edit lists by default. Use `fit --force --preserve-edits` to refit with the current embedded edits.
 
 The migration supports elliptical spots and painted brush strokes in Lightroom's structured clone and classical heal metadata, as well as elliptical entries in its older spot list. Remove tool patches reuse the selected replacement image stored in the DNG BigTable. Generated removals reference their stored alpha image, and non-generative removals use the stored brush or ellipse geometry. Unsupported operations are reported and skipped. Invalid retouch masks or missing referenced patch data produce an error.
 
