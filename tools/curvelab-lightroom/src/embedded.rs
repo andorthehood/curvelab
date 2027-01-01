@@ -163,7 +163,26 @@ struct Property {
     value: Option<String>,
 }
 
-fn find_property(rdf: Node<'_, '_>) -> Result<Option<Property>> {
+impl Property {
+    fn settings(&self) -> Result<Settings> {
+        let value = self
+            .value
+            .as_deref()
+            .context("CurveLab XMP Settings property must contain JSON text")?;
+        Settings::from_json(value).context("Invalid embedded CurveLab settings")
+    }
+
+    fn replace(self, xml: &mut String, json: &str) {
+        let replacement = if self.is_attribute {
+            escape(json, true)
+        } else {
+            element(json)
+        };
+        xml.replace_range(self.range, &replacement);
+    }
+}
+
+fn find_property(rdf: Node<'_, '_>) -> Result<Property> {
     let mut property = None;
     for description in rdf
         .children()
@@ -200,31 +219,14 @@ fn find_property(rdf: Node<'_, '_>) -> Result<Option<Property>> {
             });
         }
     }
-    Ok(property)
+    property.context("DNG does not contain CurveLab settings")
 }
 
-/// Check for the property itself, including malformed settings that must not
-/// be replaced without an explicit request.
 pub fn read_settings(path: &Path) -> Result<Settings> {
     let packet = read_packet(path)?.context("DNG does not contain CurveLab settings")?;
     let (_, xml) = Encoding::decode(&packet)?;
     let doc = parse_xml(&xml)?;
-    settings_from_rdf(rdf_root(&doc)?)
-}
-
-fn settings_from_rdf(rdf: Node<'_, '_>) -> Result<Settings> {
-    optional_settings_from_rdf(rdf)?.context("DNG does not contain CurveLab settings")
-}
-
-fn optional_settings_from_rdf(rdf: Node<'_, '_>) -> Result<Option<Settings>> {
-    find_property(rdf)?
-        .map(|property| {
-            let value = property
-                .value
-                .context("CurveLab XMP Settings property must contain JSON text")?;
-            Settings::from_json(&value).context("Invalid embedded CurveLab settings")
-        })
-        .transpose()
+    find_property(rdf_root(&doc)?)?.settings()
 }
 
 fn escape(text: &str, attribute: bool) -> String {
@@ -249,60 +251,6 @@ fn element(json: &str) -> String {
     format!(
         "<curvelab:Settings xmlns:curvelab=\"{NAMESPACE}\">{}</curvelab:Settings>",
         escape(json, false)
-    )
-}
-
-fn description(json: &str) -> String {
-    format!(
-        "<rdf:Description xmlns:rdf=\"{RDF}\" rdf:about=\"\">{}</rdf:Description>",
-        element(json)
-    )
-}
-
-#[cfg(test)]
-fn patch_xml(xml: &str, json: &str, replace: bool) -> Result<String> {
-    let doc = parse_xml(xml)?;
-    patch_rdf(xml, rdf_root(&doc)?, json, replace)
-}
-
-fn patch_rdf(xml: &str, rdf: Node<'_, '_>, json: &str, replace: bool) -> Result<String> {
-    let mut updated = xml.to_owned();
-    if let Some(property) = find_property(rdf)? {
-        ensure!(
-            replace,
-            "DNG already contains CurveLab settings; use --force to replace them"
-        );
-        let replacement = if property.is_attribute {
-            escape(json, true)
-        } else {
-            element(json)
-        };
-        updated.replace_range(property.range, &replacement);
-    } else {
-        let range = rdf.range();
-        let markup = &xml[range.clone()];
-        if let Some(body) = markup.strip_suffix("/>") {
-            let qname = markup[1..]
-                .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
-                .next()
-                .context("Invalid RDF root element")?;
-            updated.replace_range(range, &format!("{body}>{}</{qname}>", description(json)));
-        } else {
-            let close = range.start
-                + markup
-                    .rfind("</")
-                    .context("RDF root has no closing element")?;
-            updated.insert_str(close, &description(json));
-        }
-    }
-    Ok(updated)
-}
-
-#[cfg(test)]
-fn new_xml(json: &str) -> String {
-    format!(
-        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"{RDF}\">{}</rdf:RDF></x:xmpmeta>\n<?xpacket end=\"w\"?>",
-        description(json)
     )
 }
 
@@ -341,16 +289,6 @@ fn pad_packet(mut xml: String, encoding: Encoding, original_len: usize) -> Resul
     Ok(encoding.encode(&xml))
 }
 
-#[cfg(test)]
-fn update_packet(packet: Option<&[u8]>, json: &str, replace: bool) -> Result<Vec<u8>> {
-    if let Some(packet) = packet {
-        let (encoding, xml) = Encoding::decode(packet)?;
-        pad_packet(patch_xml(&xml, json, replace)?, encoding, packet.len())
-    } else {
-        pad_packet(new_xml(json), Encoding::Utf8(false), 0)
-    }
-}
-
 fn same_snapshot(before: &Metadata, after: &Metadata) -> Result<bool> {
     if before.len() != after.len() || before.modified()? != after.modified()? {
         return Ok(false);
@@ -376,18 +314,6 @@ fn same_snapshot(before: &Metadata, after: &Metadata) -> Result<bool> {
     Ok(true)
 }
 
-/// Update a private, same-directory file copy, verify the embedded settings,
-/// and atomically replace the original only after a complete successful write.
-#[cfg(test)]
-fn write_settings(path: &Path, settings: &Settings, replace: bool) -> Result<()> {
-    let json = settings.to_json()?;
-    rewrite_settings_packet(path, |_, packet| {
-        let updated = update_packet(packet, &json, replace)?;
-        Ok(Some((updated, settings.clone())))
-    })?;
-    Ok(())
-}
-
 /// Edit existing settings using the Adobe metadata from the same locked DNG
 /// snapshot. Returning false from the callback leaves the original intact.
 pub(crate) fn update_settings_from_xmp(
@@ -396,16 +322,19 @@ pub(crate) fn update_settings_from_xmp(
 ) -> Result<bool> {
     rewrite_settings_packet(path, |snapshot, packet| {
         let packet = packet.context("DNG does not contain CurveLab settings; run fit first")?;
-        let (encoding, xml) = Encoding::decode(packet)?;
+        let (encoding, mut xml) = Encoding::decode(packet)?;
         let doc = parse_xml(&xml)?;
         let rdf = rdf_root(&doc)?;
-        let mut settings = settings_from_rdf(rdf)
+        let property = find_property(rdf)
+            .context("Migration requires valid CurveLab settings; run fit first")?;
+        let mut settings = property
+            .settings()
             .context("Migration requires valid CurveLab settings; run fit first")?;
         if !edit(&mut snapshot.source, rdf, &mut settings)? {
             return Ok(None);
         }
-        let json = settings.to_json()?;
-        let updated = pad_packet(patch_rdf(&xml, rdf, &json, true)?, encoding, packet.len())?;
+        property.replace(&mut xml, &settings.to_json()?);
+        let updated = pad_packet(xml, encoding, packet.len())?;
         Ok(Some((updated, settings)))
     })
 }
@@ -419,7 +348,6 @@ struct LockedDng {
     path: PathBuf,
     source: File,
     before: Metadata,
-    copy: Option<TempPath>,
 }
 
 impl LockedDng {
@@ -432,32 +360,27 @@ impl LockedDng {
         Ok(())
     }
 
-    /// Only create the private copy when a write is needed. Copying settings
-    /// with binary patches may need to stage those blocks during preparation.
-    fn private_copy(&mut self) -> Result<&Path> {
-        if self.copy.is_none() {
-            self.check_snapshot()?;
-            let parent = self.path.parent().context("DNG has no parent directory")?;
-            let temp = Builder::new()
-                .prefix(".curvelab-")
-                .suffix(".dng")
-                .tempfile_in(parent)?;
-            #[cfg(test)]
-            COPY_ATTEMPTS.set(COPY_ATTEMPTS.get() + 1);
-            #[cfg(unix)]
-            let count =
-                fs::copy(&self.path, temp.path()).context("Could not copy DNG for safe update")?;
-            // Windows locks can prevent reading through a separate handle.
-            #[cfg(not(unix))]
-            let count = {
-                self.source.rewind()?;
-                std::io::copy(&mut self.source, &mut temp.as_file())
-                    .context("Could not copy DNG for safe update")?
-            };
-            ensure!(count == self.before.len(), "DNG changed while being copied");
-            self.copy = Some(temp.into_temp_path());
-        }
-        Ok(self.copy.as_deref().unwrap())
+    fn private_copy(&mut self) -> Result<TempPath> {
+        self.check_snapshot()?;
+        let parent = self.path.parent().context("DNG has no parent directory")?;
+        let temp = Builder::new()
+            .prefix(".curvelab-")
+            .suffix(".dng")
+            .tempfile_in(parent)?;
+        #[cfg(test)]
+        COPY_ATTEMPTS.set(COPY_ATTEMPTS.get() + 1);
+        #[cfg(unix)]
+        let count =
+            fs::copy(&self.path, temp.path()).context("Could not copy DNG for safe update")?;
+        // Windows locks can prevent reading through a separate handle.
+        #[cfg(not(unix))]
+        let count = {
+            self.source.rewind()?;
+            std::io::copy(&mut self.source, &mut temp.as_file())
+                .context("Could not copy DNG for safe update")?
+        };
+        ensure!(count == self.before.len(), "DNG changed while being copied");
+        Ok(temp.into_temp_path())
     }
 }
 
@@ -478,7 +401,6 @@ fn rewrite_settings_packet(
         path,
         source,
         before,
-        copy: None,
     };
     snapshot.check_snapshot()?;
     let packet = read_packet_from(&mut snapshot.source)?;
@@ -488,20 +410,17 @@ fn rewrite_settings_packet(
         return Ok(false);
     };
     let temp_path = snapshot.private_copy()?;
-    write_packet(temp_path, &updated)?;
+    write_packet(&temp_path, &updated)?;
     ensure!(
-        read_settings(temp_path)? == settings,
+        read_settings(&temp_path)? == settings,
         "Embedded settings failed verification"
     );
-    let updated_file = OpenOptions::new().write(true).open(temp_path)?;
+    let updated_file = OpenOptions::new().write(true).open(&temp_path)?;
     updated_file.set_permissions(snapshot.before.permissions())?;
     updated_file.sync_all()?;
     drop(updated_file);
     snapshot.check_snapshot()?;
-    snapshot
-        .copy
-        .take()
-        .unwrap()
+    temp_path
         .persist(&snapshot.path)
         .context("Could not atomically replace DNG")?;
     #[cfg(unix)]
@@ -551,6 +470,14 @@ mod tests {
         writer.build(ifd).unwrap();
     }
 
+    fn write_fixture_settings(path: &Path, adobe: &str, settings: &Settings) {
+        let settings = element(&settings.to_json().unwrap());
+        let xmp = format!(
+            "<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}<rdf:Description rdf:about=\"\">{settings}</rdf:Description></rdf:RDF>"
+        );
+        write_packet(path, xmp.as_bytes()).unwrap();
+    }
+
     fn settings(rotation: f64) -> Settings {
         let anchors = vec![[0.0, 1.0], [1.0, 0.0]];
         Settings::new(
@@ -584,11 +511,38 @@ mod tests {
     }
 
     #[test]
+    fn updates_only_the_settings_attribute_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input.dng");
+        let initial = settings(1.0);
+        let json = escape(&initial.to_json().unwrap(), true);
+        let xmp = format!(
+            r#"<rdf:RDF xmlns:rdf="{RDF}"><rdf:Description xmlns:cl="{NAMESPACE}" cl:Settings="{json}" rdf:about=""/></rdf:RDF>"#
+        );
+        fixture(&path, Some(xmp.as_bytes()));
+
+        assert!(
+            update_settings_from_xmp(&path, |_, _, settings| {
+                settings.geometry.rotation = 2.0;
+                Ok(true)
+            })
+            .unwrap()
+        );
+
+        let expected = settings(2.0);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        let packet = read_packet(&path).unwrap().unwrap();
+        let (_, updated) = Encoding::decode(&packet).unwrap();
+        let updated_json = escape(&expected.to_json().unwrap(), true);
+        assert_eq!(updated.trim_end(), xmp.replace(&json, &updated_json));
+    }
+
+    #[test]
     fn rejects_changes_during_no_op_preparation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("input.dng");
         fixture(&path, None);
-        write_settings(&path, &settings(1.0), false).unwrap();
+        write_fixture_settings(&path, "", &settings(1.0));
         let copies = COPY_ATTEMPTS.get();
         let error = update_settings_from_xmp(&path, |source, _, _| {
             source.set_len(source.metadata()?.len() + 1)?;
@@ -615,7 +569,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
 
         let mut expected = migration_settings();
-        write_settings(&path, &expected, false).unwrap();
+        write_fixture_settings(&path, adobe, &expected);
         expected
             .retouches
             .push(RetouchOperation::Clone(RetouchSpot {
@@ -648,7 +602,7 @@ mod tests {
             destination: [0.25, 0.5],
             radius: [0.2; 2],
         };
-        write_settings(&path, &manual, true).unwrap();
+        write_fixture_settings(&path, adobe, &manual);
         let unchanged = fs::read(&path).unwrap();
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), unchanged);
@@ -687,7 +641,7 @@ mod tests {
             },
             exposure_stops: 0.5,
         });
-        write_settings(&path, &expected, false).unwrap();
+        write_fixture_settings(&path, "", &expected);
         assert_no_copy(&path, || {
             for force in [false, true] {
                 let result = migrate_lightroom_retouching(&path, force).unwrap();
@@ -736,7 +690,7 @@ mod tests {
             opacity: 1.0,
         };
         expected.retouches.push(RetouchOperation::Heal(manual_heal));
-        write_settings(&path, &expected, false).unwrap();
+        write_fixture_settings(&path, adobe, &expected);
         let before = fs::read(&path).unwrap();
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -784,7 +738,7 @@ mod tests {
 
         let mut manual = expected.clone();
         manual.retouches.swap(0, 1);
-        write_settings(&path, &manual, true).unwrap();
+        write_fixture_settings(&path, adobe, &manual);
         let unchanged = fs::read(&path).unwrap();
         assert!(migrate_lightroom_retouching(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), unchanged);
@@ -819,11 +773,9 @@ mod tests {
             </rdf:Seq></crs:RetouchAreas></rdf:Description>"#,
             patch.patch_digest, digest, patch.patch_digest
         );
-        let xmp = format!("<rdf:RDF xmlns:rdf=\"{RDF}\">{adobe}</rdf:RDF>");
-        write_packet(path, xmp.as_bytes()).unwrap();
         let raw_pixels = raw_samples(path).unwrap();
         let mut expected = migration_settings();
-        write_settings(path, &expected, false).unwrap();
+        write_fixture_settings(path, &adobe, &expected);
         expected.retouches = vec![
             RetouchOperation::Patch(patch.clone()),
             RetouchOperation::Patch(SavedPatch {
@@ -911,7 +863,7 @@ mod tests {
                 feather: 0.0,
                 opacity: 1.0,
             }));
-        write_settings(&path, &expected, false).unwrap();
+        write_fixture_settings(&path, adobe, &expected);
         expected.gradients.push(Gradient {
             mask: GradientMask::Linear {
                 zero: [0.8, 0.5],
@@ -933,7 +885,7 @@ mod tests {
 
         let mut manual = expected.clone();
         manual.gradients[0].exposure_stops = 0.8;
-        write_settings(&path, &manual, true).unwrap();
+        write_fixture_settings(&path, adobe, &manual);
         let before = fs::read(&path).unwrap();
         assert!(migrate_lightroom_gradients(&path, false).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
