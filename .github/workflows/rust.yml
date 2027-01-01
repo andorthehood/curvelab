@@ -4,7 +4,13 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'tools/curvelab-lightroom/**'
+      - '.github/workflows/lightroom.yml'
   pull_request:
+    paths-ignore:
+      - 'tools/curvelab-lightroom/**'
+      - '.github/workflows/lightroom.yml'
 
 jobs:
   test:

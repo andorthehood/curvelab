@@ -1,4 +1,5 @@
 /target/
+/tools/curvelab-lightroom/target/
 /.native/
 .DS_Store
 *.dng
@@ -9,3 +10,5 @@
 *.JPEG
 !apps/cli/tests/fixtures/*.dng
 !apps/cli/tests/fixtures/*.jpg
+!tools/curvelab-lightroom/tests/fixtures/*.dng
+!tools/curvelab-lightroom/tests/fixtures/*.jpg

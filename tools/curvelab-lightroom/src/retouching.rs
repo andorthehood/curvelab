@@ -2,10 +2,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab_core::lightroom::migrate_lightroom_retouching;
+use curvelab_lightroom::migration::migrate_lightroom_retouching;
 
 #[derive(Args)]
-pub(super) struct MigrateLightroomRetouchingArgs {
+pub(super) struct RetouchingArgs {
     /// DNG containing Lightroom retouch metadata and CurveLab settings.
     dng: PathBuf,
     /// Replace the existing retouch list if it differs.
@@ -13,7 +13,7 @@ pub(super) struct MigrateLightroomRetouchingArgs {
     force: bool,
 }
 
-pub(super) fn run(args: MigrateLightroomRetouchingArgs) -> Result<()> {
+pub(super) fn run(args: RetouchingArgs) -> Result<()> {
     let result = migrate_lightroom_retouching(&args.dng, args.force)?;
     println!("Lightroom clone spots: {}", result.imported_clones);
     println!("Lightroom heal spots: {}", result.imported_heals);
@@ -43,34 +43,20 @@ mod tests {
 
     #[test]
     fn migration_accepts_a_dng_and_optional_force() {
-        let cli =
-            Cli::try_parse_from(["curvelab", "migrate-lightroom-retouching", "scan.dng"]).unwrap();
+        let cli = Cli::try_parse_from(["curvelab-lightroom", "retouching", "scan.dng"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::MigrateLightroomRetouching(MigrateLightroomRetouchingArgs {
-                force: false,
-                ..
-            })
+            Command::Retouching(RetouchingArgs { force: false, .. })
         ));
-        let cli = Cli::try_parse_from([
-            "curvelab",
-            "migrate-lightroom-retouching",
-            "scan.dng",
-            "--force",
-        ])
-        .unwrap();
+        let cli = Cli::try_parse_from(["curvelab-lightroom", "retouching", "scan.dng", "--force"])
+            .unwrap();
         assert!(matches!(
             cli.command,
-            Command::MigrateLightroomRetouching(MigrateLightroomRetouchingArgs { force: true, .. })
+            Command::Retouching(RetouchingArgs { force: true, .. })
         ));
         assert!(
-            Cli::try_parse_from([
-                "curvelab",
-                "migrate-lightroom-retouching",
-                "scan.dng",
-                "scan.json"
-            ])
-            .is_err()
+            Cli::try_parse_from(["curvelab-lightroom", "retouching", "scan.dng", "scan.json"])
+                .is_err()
         );
     }
 }

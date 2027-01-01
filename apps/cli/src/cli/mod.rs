@@ -1,8 +1,6 @@
 mod copy_settings;
 mod fit;
 mod inspect;
-mod migrate_lightroom_gradients;
-mod migrate_lightroom_retouching;
 mod output;
 mod render;
 mod set;
@@ -12,8 +10,6 @@ use clap::{Parser, Subcommand};
 use copy_settings::CopySettingsArgs;
 use fit::FitArgs;
 use inspect::InspectArgs;
-use migrate_lightroom_gradients::MigrateLightroomGradientsArgs;
-use migrate_lightroom_retouching::MigrateLightroomRetouchingArgs;
 use render::RenderArgs;
 use set::SetArgs;
 
@@ -39,10 +35,6 @@ enum Command {
     Set(SetArgs),
     /// Copy selected embedded settings from one DNG to another.
     CopySettings(CopySettingsArgs),
-    /// Import Lightroom clones, heals and removal patches into the embedded CurveLab settings.
-    MigrateLightroomRetouching(MigrateLightroomRetouchingArgs),
-    /// Import Lightroom linear and radial exposure gradients into the embedded settings.
-    MigrateLightroomGradients(MigrateLightroomGradientsArgs),
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -52,7 +44,5 @@ pub(crate) fn run() -> Result<()> {
         Command::Inspect(args) => inspect::run(args),
         Command::Set(args) => set::run(args),
         Command::CopySettings(args) => copy_settings::run(args),
-        Command::MigrateLightroomRetouching(args) => migrate_lightroom_retouching::run(args),
-        Command::MigrateLightroomGradients(args) => migrate_lightroom_gradients::run(args),
     }
 }

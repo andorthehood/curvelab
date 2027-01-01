@@ -354,7 +354,6 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "lcms2",
- "lightroom",
  "model",
  "opencv",
  "rand",
@@ -915,15 +914,6 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "lightroom"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "model",
- "roxmltree",
 ]
 
 [[package]]
