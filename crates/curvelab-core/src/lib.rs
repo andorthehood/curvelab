@@ -7,7 +7,6 @@ pub mod geometry;
 mod gradients;
 mod heal;
 pub mod jpeg;
-pub mod lightroom;
 pub mod registration;
 pub mod renderer;
 mod retouch;

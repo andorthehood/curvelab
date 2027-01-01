@@ -2,7 +2,7 @@
 
 A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in a selectable RGB working space (ProPhoto RGB by default), stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution.
 
-The [`curvelab-cli` application](apps/cli/) uses [`curvelab-core`](crates/curvelab-core/) for image processing and DNG updates. Three private workspace crates handle [settings and color math](crates/model/), [Lightroom XMP parsing](crates/lightroom/), and [TIFF metadata and BigTable storage](crates/dng_tiff/).
+The [`curvelab-cli` application](apps/cli/) uses [`curvelab-core`](crates/curvelab-core/) for image processing and DNG updates. Two private workspace crates handle [settings and color math](crates/model/) and [TIFF metadata and BigTable storage](crates/dng_tiff/). The standalone [Lightroom importer](tools/curvelab-lightroom/) converts Adobe XMP edits into embedded CurveLab settings.
 
 CurveLab currently accepts linear RGB and monochrome DNGs from scanners or cameras. Camera mosaic DNGs require demosaicing first; built-in demosaicing is a future addition.
 
@@ -30,20 +30,28 @@ cargo build --release --locked
 
 The executable is `target/release/curvelab`. You can also install it from the workspace root with `cargo install --path apps/cli --locked`. See the [OpenCV Rust installation instructions](https://github.com/twistedfall/opencv-rust/blob/master/INSTALL.md) for other platforms or custom OpenCV installations.
 
+To import Lightroom edits, build the separate CLI from the repository root.
+
+```sh
+cargo build --manifest-path tools/curvelab-lightroom/Cargo.toml --release --locked
+```
+
+The executable is `tools/curvelab-lightroom/target/release/curvelab-lightroom`. To install it, run `cargo install --path tools/curvelab-lightroom --locked`.
+
 ## Try the synthetic examples
 
 Two entirely synthetic linear DNG/reference JPEG pairs are available in [`apps/cli/tests/fixtures`](apps/cli/tests/fixtures), totaling under 800 KB. They are also used by the CLI integration tests.
 
 ![Synthetic color reference](apps/cli/tests/fixtures/color-reference.jpg)
 
-The RGB example contains a clone spot and a linear exposure gradient recorded in Lightroom XMP. Try the entire fitting, migration and rendering workflow from the repository root after building the CLI. Copy the DNG into a temporary directory because fitting and migration embed settings in the input file.
+The RGB example contains a clone spot and a linear exposure gradient recorded in Lightroom XMP. Try the entire fitting, migration and rendering workflow from the repository root after building both CLIs. Copy the DNG into a temporary directory because fitting and migration embed settings in the input file.
 
 ```sh
 demo_dir=$(mktemp -d)
 cp apps/cli/tests/fixtures/color-negative.dng "$demo_dir/color-negative.dng"
 target/release/curvelab fit "$demo_dir/color-negative.dng" apps/cli/tests/fixtures/color-reference.jpg
-target/release/curvelab migrate-lightroom-retouching "$demo_dir/color-negative.dng"
-target/release/curvelab migrate-lightroom-gradients "$demo_dir/color-negative.dng"
+tools/curvelab-lightroom/target/release/curvelab-lightroom retouching "$demo_dir/color-negative.dng"
+tools/curvelab-lightroom/target/release/curvelab-lightroom gradients "$demo_dir/color-negative.dng"
 target/release/curvelab fit "$demo_dir/color-negative.dng" apps/cli/tests/fixtures/color-reference.jpg --force --preserve-edits
 target/release/curvelab render "$demo_dir/color-negative.dng" -o "$demo_dir/rendered.jpg"
 ```
@@ -59,7 +67,6 @@ target/release/curvelab fit "$demo_dir/monochrome-negative.dng" apps/cli/tests/f
 
 ```sh
 curvelab fit input.dng reference.jpg
-curvelab migrate-lightroom-retouching input.dng
 curvelab render input.dng -o photo.jpg
 curvelab inspect input.dng
 curvelab copy-settings input.dng next-input.dng
@@ -92,9 +99,9 @@ Copied monochrome curves require a neutral destination image when rendering. Use
 
 Selecting `retouches` also transfers any referenced saved-patch image and alpha-mask blocks from the source DNG's BigTable. Saved patches retain their uncropped pixel coordinates, and each patch target rectangle must fit within the destination's uncropped decoded image. Out-of-bounds targets, missing patch blocks or conflicting destination digests cause the copy to fail. The command validates copied settings and referenced patches before atomically updating the destination metadata. Both DNGs retain their original image samples.
 
-### Lightroom retouching migration
+### Import Lightroom edits
 
-After fitting a DNG, run `curvelab migrate-lightroom-retouching input.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies operations.
+After fitting a DNG, run `curvelab-lightroom retouching input.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies operations.
 
 The current version 1 settings require `retouches` and `gradients` arrays. Fitting creates empty edit lists by default. Use `fit --force --preserve-edits` to refit with the current embedded edits.
 
@@ -104,16 +111,14 @@ The `render` command applies retouch operations in their saved sequence on the d
 
 Cloning copies translated donor pixels with bilinear interpolation. Healing transfers the donor texture while matching the destination tone using harmonic color correction with fixed boundary values. Both modes blend using the spot's feather and opacity, and source areas may extend beyond the saved crop.
 
-### Lightroom gradient migration
-
-Run `curvelab migrate-lightroom-gradients input.dng` after fitting to import exposure-only linear and radial gradients from Lightroom's mask corrections. The command updates the gradient list, preserving other CurveLab settings, Adobe metadata and image data. Identical imports are a no-op, and replacing a different existing gradient list requires `--force`.
+Run `curvelab-lightroom gradients input.dng` after fitting to import exposure-only linear and radial gradients from Lightroom's mask corrections. The command updates the gradient list, preserving other CurveLab settings, Adobe metadata and image data. Identical imports are a no-op, and replacing a different existing gradient list requires `--force`.
 
 For photos whose reference JPEG includes local edits, refit the global curves using the imported edits. This keeps local exposure changes from influencing the fitted global tone curves.
 
 ```sh
 curvelab fit input.dng reference.jpg
-curvelab migrate-lightroom-retouching input.dng
-curvelab migrate-lightroom-gradients input.dng
+curvelab-lightroom retouching input.dng
+curvelab-lightroom gradients input.dng
 curvelab fit input.dng reference.jpg --force --preserve-edits
 ```
 
@@ -334,6 +339,7 @@ The linear gradient uses a smoothstep transition between its zero and full point
 
 ```sh
 cargo test --workspace --release --locked
+cargo test --manifest-path tools/curvelab-lightroom/Cargo.toml --workspace --release --locked
 ```
 
 Run the end-to-end CLI tests on the synthetic linear DNG/reference pairs with `cargo test -p curvelab-cli --release --locked --test cli_workflow`.

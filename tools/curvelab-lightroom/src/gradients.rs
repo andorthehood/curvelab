@@ -2,10 +2,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab_core::lightroom::migrate_lightroom_gradients;
+use curvelab_lightroom::migration::migrate_lightroom_gradients;
 
 #[derive(Args)]
-pub(super) struct MigrateLightroomGradientsArgs {
+pub(super) struct GradientsArgs {
     /// DNG containing Lightroom gradient metadata and CurveLab settings.
     dng: PathBuf,
     /// Replace the existing gradient list if it differs.
@@ -13,7 +13,7 @@ pub(super) struct MigrateLightroomGradientsArgs {
     force: bool,
 }
 
-pub(super) fn run(args: MigrateLightroomGradientsArgs) -> Result<()> {
+pub(super) fn run(args: GradientsArgs) -> Result<()> {
     let result = migrate_lightroom_gradients(&args.dng, args.force)?;
     println!("Lightroom linear gradients: {}", result.imported_linear);
     println!("Lightroom radial gradients: {}", result.imported_radial);
@@ -41,31 +41,20 @@ mod tests {
 
     #[test]
     fn migration_accepts_a_dng_and_optional_force() {
-        let cli =
-            Cli::try_parse_from(["curvelab", "migrate-lightroom-gradients", "scan.dng"]).unwrap();
+        let cli = Cli::try_parse_from(["curvelab-lightroom", "gradients", "scan.dng"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::MigrateLightroomGradients(MigrateLightroomGradientsArgs { force: false, .. })
+            Command::Gradients(GradientsArgs { force: false, .. })
         ));
-        let cli = Cli::try_parse_from([
-            "curvelab",
-            "migrate-lightroom-gradients",
-            "scan.dng",
-            "--force",
-        ])
-        .unwrap();
+        let cli = Cli::try_parse_from(["curvelab-lightroom", "gradients", "scan.dng", "--force"])
+            .unwrap();
         assert!(matches!(
             cli.command,
-            Command::MigrateLightroomGradients(MigrateLightroomGradientsArgs { force: true, .. })
+            Command::Gradients(GradientsArgs { force: true, .. })
         ));
         assert!(
-            Cli::try_parse_from([
-                "curvelab",
-                "migrate-lightroom-gradients",
-                "scan.dng",
-                "scan.json",
-            ])
-            .is_err()
+            Cli::try_parse_from(["curvelab-lightroom", "gradients", "scan.dng", "scan.json",])
+                .is_err()
         );
     }
 }

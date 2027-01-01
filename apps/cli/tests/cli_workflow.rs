@@ -333,7 +333,7 @@ fn copy_settings_copies_only_selected_keys_and_preserves_images() {
 }
 
 #[test]
-fn color_negative_fit_migrate_refit_and_render() {
+fn color_negative_fit_edit_refit_and_render() {
     let temp = with_fixtures(&["color-negative.dng", "color-reference.jpg"]);
     let directory = temp.path();
     let dng = directory.join("color-negative.dng");
@@ -362,15 +362,6 @@ fn color_negative_fit_migrate_refit_and_render() {
     assert!(fitted.retouches.is_empty());
     assert!(fitted.gradients.is_empty());
 
-    run(
-        directory,
-        &["migrate-lightroom-retouching", "color-negative.dng"],
-    );
-    run(
-        directory,
-        &["migrate-lightroom-gradients", "color-negative.dng"],
-    );
-    let migrated = inspect(directory, "color-negative.dng");
     let expected_retouches = vec![RetouchOperation::Clone(RetouchSpot {
         source: [0.25, 0.1875],
         mask: RetouchMask::Ellipse {
@@ -387,15 +378,11 @@ fn color_negative_fit_migrate_refit_and_render() {
         },
         exposure_stops: 0.25,
     }];
-    assert_eq!(migrated.retouches, expected_retouches);
-    assert_eq!(migrated.gradients, expected_gradients);
-    assert_eq!(migrated.color, fitted.color);
-    assert_eq!(migrated.geometry.crop, fitted.geometry.crop);
-    assert_eq!(migrated.geometry.rotation, fitted.geometry.rotation);
-
     // Refitting must calculate geometry from the current image pair, even
     // when it preserves the previously embedded retouches and gradients.
-    let mut stale_geometry = migrated;
+    let mut stale_geometry = fitted.clone();
+    stale_geometry.retouches = expected_retouches.clone();
+    stale_geometry.gradients = expected_gradients.clone();
     stale_geometry.geometry.rotation = 180.0;
     stale_geometry.geometry.crop = [0.1, 0.1, 0.9, 0.9];
     write_settings(&dng, &stale_geometry, true).unwrap();
@@ -419,16 +406,6 @@ fn color_negative_fit_migrate_refit_and_render() {
     assert_eq!(refitted.geometry.rotation, fitted.geometry.rotation);
     assert!(matches!(refitted.color.curves, CurveSet::Rgb { .. }));
 
-    let embedded_bytes = fs::read(&dng).unwrap();
-    run(
-        directory,
-        &["migrate-lightroom-retouching", "color-negative.dng"],
-    );
-    run(
-        directory,
-        &["migrate-lightroom-gradients", "color-negative.dng"],
-    );
-    assert_eq!(fs::read(&dng).unwrap(), embedded_bytes);
     assert_eq!(load_dng(&dng).unwrap(), original);
 
     run(
