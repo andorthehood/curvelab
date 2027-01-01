@@ -2,30 +2,12 @@
 
 use anyhow::{Context, Result, ensure};
 use image::{Rgb32FImage, RgbImage};
+use model::settings::validate_geometry;
 use opencv::{
     core::{self, DataType, Mat, Scalar, Size},
     imgproc,
     prelude::*,
 };
-
-pub fn validate_geometry(rotation: f64, crop: [f64; 4]) -> Result<()> {
-    ensure!(
-        rotation.is_finite(),
-        "Geometry rotation must be a finite number of degrees"
-    );
-    let [left, top, right, bottom] = crop;
-    ensure!(
-        crop.iter().all(|coordinate| coordinate.is_finite())
-            && 0.0 <= left
-            && left < right
-            && right <= 1.0
-            && 0.0 <= top
-            && top < bottom
-            && bottom <= 1.0,
-        "Geometry crop must be an ordered rectangle within [0, 1]"
-    );
-    Ok(())
-}
 
 /// Return an edge-coordinate affine and the expanded canvas size for CCW rotation.
 pub(crate) fn rotation_canvas(

@@ -3,13 +3,15 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use curvelab_core::{
-    color::{ColorTransform, WorkingColorSpace},
     embedded::{has_settings, read_settings, write_settings},
     fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit},
     geometry::apply_geometry,
     jpeg::load_reference,
     registration::estimate_geometry,
     renderer::{prepare_image, render_curves},
+};
+use model::{
+    color::{ColorTransform, WorkingColorSpace},
     settings::{CurveSet, Settings},
 };
 

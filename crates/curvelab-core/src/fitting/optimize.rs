@@ -1,10 +1,10 @@
 //! Refine the control point coordinates using paired, perceptual colour error.
 
 use super::{Curves, Point, Rgb, quantile, sort_values};
-use crate::bezier::PreparedBezier;
-use crate::color::{PreparedTransform, oklab, srgb_decode, srgb8_to_oklab};
 use anyhow::{Result, ensure};
 use image::{Rgb32FImage, RgbImage};
+use model::bezier::PreparedBezier;
+use model::color::{PreparedTransform, oklab, srgb_decode, srgb8_to_oklab};
 use rand::{SeedableRng, rngs::StdRng, seq::index};
 use rayon::prelude::*;
 
@@ -435,8 +435,8 @@ fn refine_anchors<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::ColorTransform;
     use image::Rgb as Pixel;
+    use model::color::ColorTransform;
 
     #[test]
     fn sampling_keeps_exact_pixel_pairs_above_thumbnail_size() {

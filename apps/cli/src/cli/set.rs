@@ -5,10 +5,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use curvelab_core::{
-    embedded::{has_settings, write_settings},
-    settings::Settings,
-};
+use curvelab_core::embedded::{has_settings, write_settings};
+use model::settings::Settings;
 
 #[derive(Args)]
 pub(super) struct SetArgs {

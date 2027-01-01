@@ -4,17 +4,15 @@ use std::{
     process::Command,
 };
 
-use curvelab_core::{
+use curvelab_core::{dng::load_dng, embedded::write_settings, jpeg::save_jpeg};
+use image::{Rgb, RgbImage};
+use model::{
     color::{ColorTransform, WorkingColorSpace},
-    dng::load_dng,
-    embedded::write_settings,
-    jpeg::save_jpeg,
     settings::{
         CurveSet, Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot,
         SETTINGS_VERSION, Settings,
     },
 };
-use image::{Rgb, RgbImage};
 use tempfile::TempDir;
 
 fn fixture_directory() -> PathBuf {

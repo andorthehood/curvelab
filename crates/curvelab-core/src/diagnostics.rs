@@ -14,9 +14,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    color::{ColorTransform, srgb_encode},
     geometry::{resize_reference, resize_source},
     jpeg::write_jpeg,
+};
+use model::{
+    color::{ColorTransform, srgb_encode},
     settings::{GeometrySettings, Settings},
 };
 
@@ -163,7 +165,7 @@ impl Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::CurveSet;
+    use model::settings::CurveSet;
 
     #[test]
     fn portrait_previews_share_a_bounded_grid_and_preserve_zero_difference() {

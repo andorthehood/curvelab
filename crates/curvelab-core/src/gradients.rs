@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use image::Rgb32FImage;
 use rayon::prelude::*;
 
-use crate::settings::{Gradient, GradientMask};
+use model::settings::{Gradient, GradientMask};
 
 // Coordinates use a common physical scale (the longer image dimension),
 // preserving distances and angles on non-square images.

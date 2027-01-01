@@ -1,93 +1,23 @@
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use roxmltree::Node;
 
-use crate::{
-    dng::decoded_dimensions_from,
-    embedded::update_settings_from_xmp,
-    saved_patch::validate_saved_patch,
-    settings::{
-        PatchMask, PatchTransferFunction, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot,
-        SavedPatch,
-    },
-    tiff_xmp::BigTableReader,
+use model::settings::{
+    PatchMask, PatchTransferFunction, RetouchMask, RetouchMode, RetouchOperation, RetouchSpot,
+    SavedPatch,
 };
 
-use super::{
-    should_replace,
-    xmp::{
-        document_property, number, optional_bool, optional_number, property, required,
-        required_number, resource, sequence_items, structured_property,
-    },
+use super::xmp::{
+    document_property, number, optional_bool, optional_number, property, required, required_number,
+    resource, sequence_items, structured_property,
 };
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct RetouchMigration {
-    pub imported_clones: usize,
-    pub imported_heals: usize,
-    pub imported_patches: usize,
-    pub skipped_other: usize,
-    pub updated: bool,
-}
-
-/// Import clones, heals and saved removal patches from the existing Lightroom XMP.
-/// The source order is preserved across operation types. Empty or identical
-/// imports leave the existing list intact.
-pub fn migrate_lightroom_retouching(path: &Path, force: bool) -> Result<RetouchMigration> {
-    let mut result = RetouchMigration::default();
-    let updated = update_settings_from_xmp(path, |snapshot, rdf, settings| {
-        let parsed = parse_retouch(rdf)?;
-        for operation in &parsed.operations {
-            match operation {
-                RetouchOperation::Clone(_) => result.imported_clones += 1,
-                RetouchOperation::Heal(_) => result.imported_heals += 1,
-                RetouchOperation::Patch(_) => result.imported_patches += 1,
-            }
-        }
-        result.skipped_other = parsed.skipped_other;
-        let replace = should_replace(
-            &settings.retouches,
-            &parsed.operations,
-            force,
-            "retouch operations",
-        )?;
-        if let Some(canvas) = parsed.patch_canvas {
-            ensure!(
-                decoded_dimensions_from(snapshot)? == canvas,
-                "Lightroom patch canvas does not match the decoded image dimensions"
-            );
-        }
-        // Validate the existing binary tables before committing a reference to
-        // them. No image bytes are rewritten by migration.
-        let mut reader = None;
-        for (index, operation) in parsed.operations.iter().enumerate() {
-            if let RetouchOperation::Patch(patch) = operation {
-                let context = || format!("Cannot import retouch patch {}", index + 1);
-                let reader = match &mut reader {
-                    Some(reader) => reader,
-                    None => reader.insert(
-                        BigTableReader::from_file(snapshot.try_clone()?).with_context(context)?,
-                    ),
-                };
-                validate_saved_patch(reader, patch).with_context(context)?;
-            }
-        }
-        if !replace {
-            return Ok(false);
-        }
-        settings.retouches = parsed.operations;
-        Ok(true)
-    })?;
-    result.updated = updated;
-    Ok(result)
-}
 
 #[derive(Default)]
-struct ParsedRetouch {
-    operations: Vec<RetouchOperation>,
-    skipped_other: usize,
-    patch_canvas: Option<[u32; 2]>,
+pub struct ParsedRetouch {
+    pub operations: Vec<RetouchOperation>,
+    pub skipped_other: usize,
+    pub patch_canvas: Option<[u32; 2]>,
 }
 
 fn parse_mode(kind: &str) -> Option<RetouchMode> {
@@ -100,7 +30,7 @@ fn parse_mode(kind: &str) -> Option<RetouchMode> {
     }
 }
 
-fn parse_retouch(rdf: Node<'_, '_>) -> Result<ParsedRetouch> {
+pub fn parse_retouch(rdf: Node<'_, '_>) -> Result<ParsedRetouch> {
     // Modern XMP can also include RetouchInfo as a copy of the elliptical
     // spots. Use the complete RetouchAreas list when present to preserve
     // their original order and avoid importing duplicates.
@@ -195,7 +125,7 @@ fn parse_retouch_area(area: Node<'_, '_>, mode: RetouchMode) -> Result<RetouchOp
         "Mask/Paint" => parse_brush(mask, Some(feather))?,
         what => anyhow::bail!("Unsupported Lightroom retouch mask {what}"),
     };
-    // Lightroom stores these positions on the uncropped, unrotated imagener
+    // Lightroom stores these positions on the uncropped, unrotated image
     // canvas, even when EXIF orientation is set. A brush's source anchor
     // corresponds to its first dab.
     let spot = RetouchSpot {
@@ -453,7 +383,7 @@ fn parse_legacy_retouch(text: &str) -> Result<Option<RetouchOperation>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lightroom::xmp::{CRS, RDF};
+    use crate::xmp::{CRS, RDF};
     use roxmltree::Document;
 
     fn parse(body: &str) -> Result<ParsedRetouch> {
