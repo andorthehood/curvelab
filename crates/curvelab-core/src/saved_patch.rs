@@ -15,7 +15,7 @@ use rawler::{
 use crate::{
     color::srgb_decode,
     retouch::RasterMask,
-    settings::{PatchGamma, PatchMask, SavedPatch},
+    settings::{PatchMask, PatchTransferFunction, SavedPatch},
     tiff_xmp::{read_bigtable_blocks, validate_image_table_tiff},
 };
 
@@ -278,11 +278,11 @@ fn blend_patch(
         let pixel = scan.get_pixel_mut(x, y);
         for channel in 0..3 {
             let value = f64::from(encoded[channel]) / 65535.0;
-            let linear = match patch.gamma {
-                PatchGamma::Linear => value,
-                PatchGamma::Srgb => srgb_decode(value),
+            let linear = match patch.transfer_function {
+                PatchTransferFunction::Linear => value,
+                PatchTransferFunction::Srgb => srgb_decode(value),
             };
-            let [low, high] = patch.remap[channel];
+            let [low, high] = patch.linear_rgb_ranges[channel];
             let replacement = (low * (1.0 - linear) + high * linear).clamp(0.0, 1.0);
             pixel[channel] =
                 (f64::from(pixel[channel]) * (1.0 - weight) + replacement * weight) as f32;
@@ -377,8 +377,8 @@ fn fixture_with_image_data(
             patch_digest: "12".repeat(16),
             mask,
             target: [2, 0, 3, 1],
-            remap: [[0.0, 1.0]; 3],
-            gamma: PatchGamma::Srgb,
+            linear_rgb_ranges: [[0.0, 1.0]; 3],
+            transfer_function: PatchTransferFunction::Srgb,
             opacity: 1.0,
         },
     )
@@ -415,7 +415,7 @@ mod tests {
     fn linearizes_patch_rgb_before_remapping_and_alpha_blending() {
         let (file, mut patch) = fixture_with_samples([32768, 16384, 65535], Some(128));
         patch.opacity = 0.5;
-        patch.remap = [[0.2, 0.7], [0.1, 0.5], [0.0, 0.8]];
+        patch.linear_rgb_ranges = [[0.2, 0.7], [0.1, 0.5], [0.0, 0.8]];
         let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
         apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
         let alpha = 128.0 / 255.0 * 0.5;

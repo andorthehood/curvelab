@@ -109,8 +109,8 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     let reference = load_reference(&args.reference).context("Cannot load the reference JPEG")?;
     let (rotation, crop) = estimate_geometry(&scan, &reference)?;
     let scan = if let Some(settings) = existing.as_mut() {
-        settings.rotation = rotation;
-        settings.crop = crop;
+        settings.geometry.rotation = rotation;
+        settings.geometry.crop = crop;
         prepare_scan(&scan, settings, Some(&args.dng))?
     } else if rotation == 0.0 && crop == [0.0, 0.0, 1.0, 1.0] {
         scan
@@ -138,7 +138,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
         .context("Settings were embedded successfully; JPEG export failed. Use render to retry.")?;
     println!("Rotation: {rotation:.3}°, crop: {crop:?}");
     println!("Optimizer downsampling factor: {}", args.downsample);
-    let matrix_status = if settings.color.color_transform.input_adjustment_matrix
+    let matrix_status = if settings.color.transform.input_adjustment_matrix
         == fit_options.color_transform.input_adjustment_matrix
     {
         "identity retained"
@@ -148,7 +148,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     println!("Matrix fit: perceptual ({matrix_status})");
     println!(
         "Working space: {}",
-        settings.color.color_transform.working_color_space.label()
+        settings.color.transform.working_color_space.label()
     );
     match &settings.color.curves {
         CurveSet::Rgb {

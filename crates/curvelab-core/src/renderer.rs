@@ -19,7 +19,7 @@ use crate::{
 pub fn render_curves(scan: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
     settings.validate_format()?;
     let color = &settings.color;
-    let transform = color.color_transform.prepare()?;
+    let transform = color.transform.prepare()?;
     let mut output = vec![0u8; scan.as_raw().len()];
     match &color.curves {
         CurveSet::Rgb {
@@ -87,14 +87,18 @@ pub fn prepare_scan(
     source_dng: Option<&Path>,
 ) -> Result<Rgb32FImage> {
     if settings.retouches.is_empty() && settings.gradients.is_empty() {
-        return apply_geometry(scan, settings.rotation, settings.crop);
+        return apply_geometry(scan, settings.geometry.rotation, settings.geometry.crop);
     }
     let mut adjusted = scan.clone();
     if !settings.retouches.is_empty() {
         apply_retouches(&mut adjusted, &settings.retouches, source_dng)?;
     }
     apply_gradients(&mut adjusted, &settings.gradients)?;
-    apply_geometry(&adjusted, settings.rotation, settings.crop)
+    apply_geometry(
+        &adjusted,
+        settings.geometry.rotation,
+        settings.geometry.crop,
+    )
 }
 
 /// Apply scan edits and geometry before rendering the color or monochrome curves.
@@ -171,7 +175,7 @@ mod tests {
             CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
         let full = render(&scan, &settings, None).unwrap();
-        settings.crop = [0.0, 0.0, 1.0, 0.5];
+        settings.geometry.crop = [0.0, 0.0, 1.0, 0.5];
         let before = render(&scan, &settings, None).unwrap();
         settings
             .retouches

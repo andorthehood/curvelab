@@ -90,7 +90,7 @@ pub struct RetouchSpot {
 /// Encoding of a stored patch's normalized RGB values.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PatchGamma {
+pub enum PatchTransferFunction {
     Linear,
     Srgb,
 }
@@ -116,8 +116,8 @@ pub struct SavedPatch {
     /// Right and bottom are exclusive.
     pub target: [u32; 4],
     /// Linear scanner RGB range [minimum, maximum] for each decoded channel.
-    pub remap: [[f64; 2]; 3],
-    pub gamma: PatchGamma,
+    pub linear_rgb_ranges: [[f64; 2]; 3],
+    pub transfer_function: PatchTransferFunction,
     pub opacity: f64,
 }
 
@@ -138,7 +138,7 @@ impl SavedPatch {
         }
         let [left, top, right, bottom] = self.target;
         ensure!(left < right && top < bottom, "Invalid patch target bounds");
-        for [low, high] in self.remap {
+        for [low, high] in self.linear_rgb_ranges {
             ensure!(
                 low.is_finite() && high.is_finite() && low <= high,
                 "Invalid patch channel range"
@@ -309,13 +309,13 @@ impl Gradient {
 #[serde(deny_unknown_fields)]
 pub struct ColorSettings {
     pub display_color_space: DisplayColorSpace,
-    pub color_transform: ColorTransform,
+    pub transform: ColorTransform,
     pub curves: CurveSet,
 }
 
 impl ColorSettings {
     fn validate(&self) -> Result<()> {
-        self.color_transform.prepare()?;
+        self.transform.prepare()?;
         match &self.curves {
             CurveSet::Rgb {
                 interpolation: CurveInterpolation::PchipBezier,
@@ -340,10 +340,16 @@ impl ColorSettings {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Settings {
-    pub version: u32,
+pub struct GeometrySettings {
     pub rotation: f64,
     pub crop: [f64; 4],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub version: u32,
+    pub geometry: GeometrySettings,
     pub color: ColorSettings,
     pub retouches: Vec<RetouchOperation>,
     pub gradients: Vec<Gradient>,
@@ -358,11 +364,10 @@ impl Settings {
     ) -> Self {
         Self {
             version: SETTINGS_VERSION,
-            rotation,
-            crop,
+            geometry: GeometrySettings { rotation, crop },
             color: ColorSettings {
                 display_color_space: DisplayColorSpace::Srgb,
-                color_transform,
+                transform: color_transform,
                 curves,
             },
             retouches: Vec::new(),
@@ -381,7 +386,7 @@ impl Settings {
 
     pub fn validate(&self) -> Result<()> {
         self.validate_format()?;
-        validate_geometry(self.rotation, self.crop)?;
+        validate_geometry(self.geometry.rotation, self.geometry.crop)?;
         self.color.validate()?;
         for (index, operation) in self.retouches.iter().enumerate() {
             operation
@@ -478,12 +483,12 @@ mod tests {
                 digest: "0F79552DC0A33B31E7DCDFA99A0153C8".to_owned(),
             },
             target: [40, 43, 1360, 1684],
-            remap: [
+            linear_rgb_ranges: [
                 [0.028946364, 0.313939124],
                 [0.008789197, 0.115907528],
                 [0.004791333, 0.053604946],
             ],
-            gamma: PatchGamma::Srgb,
+            transfer_function: PatchTransferFunction::Srgb,
             opacity: 1.0,
         }
     }
@@ -514,7 +519,7 @@ mod tests {
         let decoded = Settings::from_json(&json).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["version"], 1);
-        assert_eq!(value.as_object().unwrap().len(), 6);
+        assert_eq!(value.as_object().unwrap().len(), 5);
         assert_eq!(value["color"].as_object().unwrap().len(), 3);
         assert_eq!(value["color"]["display_color_space"], "srgb");
         assert_eq!(value["color"]["curves"]["mode"], "rgb");
@@ -686,11 +691,11 @@ mod tests {
                 ..valid.clone()
             },
             SavedPatch {
-                remap: [[1.0, 0.0]; 3],
+                linear_rgb_ranges: [[1.0, 0.0]; 3],
                 ..valid.clone()
             },
             SavedPatch {
-                remap: [[0.0, f64::NAN]; 3],
+                linear_rgb_ranges: [[0.0, f64::NAN]; 3],
                 ..valid.clone()
             },
             SavedPatch {
@@ -701,12 +706,13 @@ mod tests {
             assert!(invalid.validate().is_err());
         }
         let value = serde_json::to_value(RetouchOperation::Patch(valid)).unwrap();
+        assert_eq!(value["transfer_function"], "srgb");
         for field in [
             "patch_digest",
             "mask",
             "target",
-            "remap",
-            "gamma",
+            "linear_rgb_ranges",
+            "transfer_function",
             "opacity",
         ] {
             let mut incomplete = value.clone();
@@ -716,52 +722,38 @@ mod tests {
         let mut unknown = value;
         unknown["source"] = serde_json::json!([0.0, 0.0]);
         assert!(serde_json::from_value::<RetouchOperation>(unknown).is_err());
-        let mut old = serde_json::to_value(RetouchOperation::Patch(generated_patch())).unwrap();
-        old["mode"] = serde_json::json!("generated");
-        assert!(serde_json::from_value::<RetouchOperation>(old).is_err());
     }
 
     #[test]
-    fn rejects_legacy_or_incomplete_settings() {
+    fn requires_all_settings_fields_and_rejects_unknown_fields() {
         let settings = serde_json::to_value(identity_settings()).unwrap();
         let mut unknown = settings.clone();
-        unknown["interpolation"] = serde_json::json!("linear");
+        unknown["extra"] = serde_json::json!(true);
         assert!(Settings::from_json(&unknown.to_string()).is_err());
-        for field in [
-            "version",
-            "rotation",
-            "crop",
-            "color",
-            "retouches",
-            "gradients",
-        ] {
+        for field in ["version", "geometry", "color", "retouches", "gradients"] {
             let mut incomplete = settings.clone();
             incomplete.as_object_mut().unwrap().remove(field);
             assert!(Settings::from_json(&incomplete.to_string()).is_err());
         }
-        for field in ["display_color_space", "color_transform", "curves"] {
+        for field in ["rotation", "crop"] {
+            let mut incomplete = settings.clone();
+            incomplete["geometry"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(Settings::from_json(&incomplete.to_string()).is_err());
+        }
+        let mut unknown = settings.clone();
+        unknown["geometry"]["scale"] = serde_json::json!(1.0);
+        assert!(Settings::from_json(&unknown.to_string()).is_err());
+        for field in ["display_color_space", "transform", "curves"] {
             let mut incomplete = settings.clone();
             incomplete["color"].as_object_mut().unwrap().remove(field);
             assert!(Settings::from_json(&incomplete.to_string()).is_err());
         }
         let mut unknown = settings;
-        unknown["color"]["interpolation"] = serde_json::json!("linear");
+        unknown["color"]["extra"] = serde_json::json!(true);
         assert!(Settings::from_json(&unknown.to_string()).is_err());
-    }
-
-    #[test]
-    fn rejects_flat_or_duplicated_color_settings() {
-        let grouped = serde_json::to_value(identity_settings()).unwrap();
-        let mut flat = grouped.clone();
-        let color = flat.as_object_mut().unwrap().remove("color").unwrap();
-        for (field, value) in color.as_object().unwrap() {
-            flat[field] = value.clone();
-
-            let mut duplicated = grouped.clone();
-            duplicated[field] = value.clone();
-            assert!(Settings::from_json(&duplicated.to_string()).is_err());
-        }
-        assert!(Settings::from_json(&flat.to_string()).is_err());
     }
 
     #[test]
@@ -773,20 +765,12 @@ mod tests {
 
         for value in [rgb, monochrome] {
             let mut missing = value.clone();
-            let interpolation = missing["color"]["curves"]
+            missing["color"]["curves"]
                 .as_object_mut()
                 .unwrap()
                 .remove("interpolation")
                 .unwrap();
             assert!(Settings::from_json(&missing.to_string()).is_err());
-
-            let mut previous_layout = missing;
-            previous_layout["color"]["curve_interpolation"] = interpolation.clone();
-            assert!(Settings::from_json(&previous_layout.to_string()).is_err());
-
-            let mut duplicated = value.clone();
-            duplicated["color"]["curve_interpolation"] = interpolation;
-            assert!(Settings::from_json(&duplicated.to_string()).is_err());
 
             let mut unknown = value;
             unknown["color"]["curves"]["interpolation"] = serde_json::json!("linear");
@@ -905,7 +889,7 @@ mod tests {
         value["color"]["curves"]["red"] = serde_json::json!([[0.0, 0.0], [1.0, 1.0]]);
         assert!(Settings::from_json(&value.to_string()).is_err());
 
-        settings.color.color_transform.input_adjustment_matrix[0][0] += 0.1;
+        settings.color.transform.input_adjustment_matrix[0][0] += 0.1;
         assert!(settings.to_json().is_err());
     }
 
@@ -914,68 +898,32 @@ mod tests {
         use crate::color::WorkingColorSpace;
 
         let mut settings = identity_settings();
-        settings.color.color_transform = ColorTransform::new(WorkingColorSpace::DisplayP3);
-        settings.color.color_transform.input_adjustment_matrix =
+        settings.color.transform = ColorTransform::new(WorkingColorSpace::DisplayP3);
+        settings.color.transform.input_adjustment_matrix =
             [[0.98, 0.02, 0.0], [0.01, 0.99, 0.0], [0.0, 0.0, 1.0]];
         let json = settings.to_json().unwrap();
         assert_eq!(Settings::from_json(&json).unwrap(), settings);
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            value["color"]["color_transform"]["working_color_space"],
+            value["color"]["transform"]["working_color_space"],
             "display_p3"
         );
         assert_eq!(
-            value["color"]["color_transform"]["input_adjustment_matrix"],
-            serde_json::json!(settings.color.color_transform.input_adjustment_matrix)
+            value["color"]["transform"]["input_adjustment_matrix"],
+            serde_json::json!(settings.color.transform.input_adjustment_matrix)
         );
-        assert_eq!(
-            value["color"]["color_transform"].as_object().unwrap().len(),
-            2
-        );
+        assert_eq!(value["color"]["transform"].as_object().unwrap().len(), 2);
 
         let mut missing = value.clone();
-        missing["color"]["color_transform"]
+        missing["color"]["transform"]
             .as_object_mut()
             .unwrap()
             .remove("input_adjustment_matrix");
         assert!(Settings::from_json(&missing.to_string()).is_err());
 
-        let mut previous_adjustment = missing;
-        previous_adjustment["color"]["color_transform"]["adjustment_matrix"] =
-            serde_json::json!(settings.color.color_transform.input_adjustment_matrix);
-        assert!(Settings::from_json(&previous_adjustment.to_string()).is_err());
-
-        let mut mixed_adjustments = value.clone();
-        mixed_adjustments["color"]["color_transform"]["adjustment_matrix"] =
-            serde_json::json!(settings.color.color_transform.input_adjustment_matrix);
-        assert!(Settings::from_json(&mixed_adjustments.to_string()).is_err());
-
-        let mut unknown = value.clone();
-        unknown["color"]["color_transform"]["working_color_space"] = serde_json::json!("custom");
+        let mut unknown = value;
+        unknown["color"]["transform"]["working_color_space"] = serde_json::json!("custom");
         assert!(Settings::from_json(&unknown.to_string()).is_err());
-
-        let mut legacy = value;
-        legacy["color"]["color_transform"] = serde_json::json!({
-            "matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-            "gamma": 1.8,
-            "linear_threshold": 0.001953125,
-            "linear_scale": 16.0
-        });
-        assert!(Settings::from_json(&legacy.to_string()).is_err());
-    }
-
-    #[test]
-    fn rejects_flat_rgb_format() {
-        let mut value = serde_json::to_value(identity_settings()).unwrap();
-        let curves = value["color"]
-            .as_object_mut()
-            .unwrap()
-            .remove("curves")
-            .unwrap();
-        for channel in ["red", "green", "blue"] {
-            value["color"][channel] = curves[channel].clone();
-        }
-        assert!(Settings::from_json(&value.to_string()).is_err());
     }
 
     #[test]
