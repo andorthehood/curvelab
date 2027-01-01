@@ -4,26 +4,15 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'tools/curvelab-lightroom/**'
+      - '.github/workflows/lightroom.yml'
   pull_request:
+    paths-ignore:
+      - 'tools/curvelab-lightroom/**'
+      - '.github/workflows/lightroom.yml'
 
 jobs:
-  lightroom:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tools/curvelab-lightroom
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all --check
-      - name: Test release build
-        run: cargo test --workspace --release --locked
-
   test:
     runs-on: ubuntu-latest
     steps:
