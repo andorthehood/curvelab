@@ -1,12 +1,12 @@
 //! Jointly refine an input-only working-space adjustment and compact curves.
 
 use super::{Curves, Rgb, optimize};
-use crate::{
+use anyhow::{Result, ensure};
+use image::{Rgb32FImage, RgbImage};
+use model::{
     color::{ColorTransform, PreparedRgb, oklab, srgb_to_oklab},
     settings::CurveSet,
 };
-use anyhow::{Result, ensure};
-use image::{Rgb32FImage, RgbImage};
 use opencv::{
     core::{self, Mat},
     prelude::*,
@@ -610,8 +610,8 @@ pub(super) fn candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bezier::PreparedBezier;
     use image::Rgb as Pixel;
+    use model::bezier::PreparedBezier;
 
     #[test]
     fn color_stratified_samples_are_deterministic_and_bounded() {
@@ -680,7 +680,7 @@ mod tests {
         });
         let [red, green, blue] = points.clone();
         let curves = CurveSet::rgb(red, green, blue);
-        let settings = crate::settings::Settings::new(
+        let settings = model::settings::Settings::new(
             0.0,
             [0.0, 0.0, 1.0, 1.0],
             desired.clone(),

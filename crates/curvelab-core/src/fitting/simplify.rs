@@ -1,8 +1,8 @@
 //! Reduce a densely sampled curve to a few shape-preserving Bézier anchors.
 
 use super::Point;
-use crate::bezier::PreparedBezier;
 use anyhow::Result;
+use model::bezier::PreparedBezier;
 
 fn active_points(curve: &[Point]) -> Vec<Point> {
     let first = curve.windows(2).position(|pair| pair[0][1] != pair[1][1]);

@@ -2,7 +2,6 @@
 
 use crate::bezier::PreparedBezier;
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 type Matrix = [[f64; 3]; 3];
@@ -183,13 +182,7 @@ impl ColorTransform {
     }
 }
 
-pub(crate) fn is_monochrome<T: PartialEq + Sync>(samples: &[T]) -> bool {
-    samples
-        .par_chunks_exact(3)
-        .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2])
-}
-
-pub(crate) fn srgb_decode(component: f64) -> f64 {
+pub fn srgb_decode(component: f64) -> f64 {
     let value = component.clamp(0.0, 1.0);
     if value <= 0.04045 {
         value / 12.92
@@ -198,7 +191,7 @@ pub(crate) fn srgb_decode(component: f64) -> f64 {
     }
 }
 
-pub(crate) fn srgb_encode(value: f64) -> f64 {
+pub fn srgb_encode(value: f64) -> f64 {
     let encoded = if value <= 0.0031308 {
         12.92 * value
     } else {
@@ -224,17 +217,17 @@ const OKLAB: Matrix = [
 ];
 
 /// Convert linear sRGB to OKLab.
-pub(crate) fn oklab(linear_rgb: [f64; 3]) -> [f64; 3] {
+pub fn oklab(linear_rgb: [f64; 3]) -> [f64; 3] {
     multiply(&OKLAB, multiply(&LMS, linear_rgb).map(f64::cbrt))
 }
 
 /// Decode display-encoded sRGB and convert it to OKLab.
-pub(crate) fn srgb_to_oklab(encoded: [f64; 3]) -> [f64; 3] {
+pub fn srgb_to_oklab(encoded: [f64; 3]) -> [f64; 3] {
     oklab(encoded.map(srgb_decode))
 }
 
 /// Decode 8-bit display-encoded sRGB and convert it to OKLab.
-pub(crate) fn srgb8_to_oklab(encoded: [u8; 3]) -> [f64; 3] {
+pub fn srgb8_to_oklab(encoded: [u8; 3]) -> [f64; 3] {
     srgb_to_oklab(encoded.map(|value| f64::from(value) / 255.0))
 }
 
@@ -322,16 +315,13 @@ pub struct PreparedTransform {
 }
 
 /// Evaluate all three curves through the standard output conversion.
-pub(crate) struct PreparedRgb {
+pub struct PreparedRgb {
     transform: PreparedTransform,
     curves: [PreparedBezier; 3],
 }
 
 impl PreparedRgb {
-    pub(crate) fn new(
-        transform: PreparedTransform,
-        [red, green, blue]: [&[[f64; 2]]; 3],
-    ) -> Result<Self> {
+    pub fn new(transform: PreparedTransform, [red, green, blue]: [&[[f64; 2]]; 3]) -> Result<Self> {
         Ok(Self {
             transform,
             curves: [
@@ -342,13 +332,13 @@ impl PreparedRgb {
         })
     }
 
-    pub(crate) fn linear_srgb(&self, source: [f64; 3]) -> [f64; 3] {
+    pub fn linear_srgb(&self, source: [f64; 3]) -> [f64; 3] {
         let working = self.transform.to_working_rgb(source);
         let mapped = std::array::from_fn(|channel| self.curves[channel].evaluate(working[channel]));
         self.transform.from_working_linear_rgb(mapped)
     }
 
-    pub(crate) fn srgb8(&self, source: [f64; 3]) -> [u8; 3] {
+    pub fn srgb8(&self, source: [f64; 3]) -> [u8; 3] {
         self.linear_srgb(source)
             .map(|value| (srgb_encode(value) * 255.0).round_ties_even() as u8)
     }
@@ -380,11 +370,11 @@ impl PreparedTransform {
         srgb_encode(self.decode_working(encoded))
     }
 
-    pub(crate) fn decode_working(&self, component: f64) -> f64 {
+    pub fn decode_working(&self, component: f64) -> f64 {
         self.working_color_space.decode(component.clamp(0.0, 1.0))
     }
 
-    pub(crate) fn linear_working_to_srgb(&self, linear: [f64; 3]) -> [f64; 3] {
+    pub fn linear_working_to_srgb(&self, linear: [f64; 3]) -> [f64; 3] {
         multiply(&self.output_matrix, linear).map(|value| value.clamp(0.0, 1.0))
     }
 

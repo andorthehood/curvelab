@@ -11,15 +11,17 @@ use rawler::{
 };
 
 use crate::{
-    color::srgb_decode,
     retouch::RasterMask,
-    settings::{PatchMask, PatchTransferFunction, SavedPatch},
     tiff_image::{
         BITS, COMPRESSION, HEIGHT, LINEARIZATION, PHOTOMETRIC, PLANAR, ROWS_PER_STRIP,
         SAMPLE_FORMAT, SAMPLES, STRIP_BYTE_COUNTS, STRIP_OFFSETS, TILE_BYTE_COUNTS, TILE_HEIGHT,
         TILE_OFFSETS, TILE_WIDTH, WIDTH, decode_unsigned, normalize_storage, storage_values,
     },
-    tiff_xmp::{BigTableReader, validate_image_table_tiff},
+};
+use dng_tiff::{BigTableReader, validate_image_table_tiff};
+use model::{
+    color::srgb_decode,
+    settings::{PatchMask, PatchTransferFunction, SavedPatch},
 };
 
 const JPEG_XL: u32 = 52546;
@@ -218,8 +220,8 @@ pub(crate) fn validate_saved_patch(reader: &mut BigTableReader, patch: &SavedPat
     Ok(())
 }
 
-/// Blend saved replacement pixels into the current uncropped imagener
-/// image. Later retouch operations can sample the completed result.
+/// Blend saved replacement pixels into the current uncropped image.
+/// Later retouch operations can sample the completed result.
 pub(crate) fn apply_saved_patch(
     image: &mut Rgb32FImage,
     reader: &mut BigTableReader,
@@ -339,7 +341,7 @@ fn fixture_with_image_data(
             }
         }
         None => PatchMask::Geometry {
-            geometry: crate::settings::RetouchMask::Ellipse {
+            geometry: model::settings::RetouchMask::Ellipse {
                 destination: [0.625, 0.5],
                 radius: [0.1; 2],
             },
@@ -395,9 +397,9 @@ mod tests {
 
     #[test]
     fn multiple_saved_patches_share_the_index_and_apply_in_order() {
-        use crate::{
-            retouch::apply_retouches, settings::RetouchOperation, tiff_xmp::merge_bigtable_blocks,
-        };
+        use crate::retouch::apply_retouches;
+        use dng_tiff::merge_bigtable_blocks;
+        use model::settings::RetouchOperation;
 
         let (file, first) = fixture();
         let (other, mut second) = fixture_with_samples([0; 3], None);
@@ -476,7 +478,7 @@ mod tests {
 
     #[test]
     fn geometry_masks_apply_a_saved_patch_without_an_alpha_image() {
-        use crate::settings::RetouchMask;
+        use model::settings::RetouchMask;
 
         let (file, mut patch) = geometry_fixture();
         let original = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));

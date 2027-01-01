@@ -4,13 +4,13 @@ mod adjustment;
 mod optimize;
 mod simplify;
 
-use crate::color::{ColorTransform, PreparedTransform, is_monochrome, srgb8_to_oklab};
 use crate::diagnostics::Diagnostics;
 use crate::geometry::{resize_pair, resize_reference};
-use crate::renderer::render_curves;
-use crate::settings::{CurveSet, Settings};
+use crate::renderer::{is_monochrome, render_curves};
 use anyhow::{Result, ensure};
 use image::{ImageBuffer, Pixel, Rgb32FImage, RgbImage};
+use model::color::{ColorTransform, PreparedTransform, srgb8_to_oklab};
+use model::settings::{CurveSet, Settings};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::json;
@@ -916,8 +916,8 @@ fn fit_paired_channel(source: Vec<f64>, mut target: Vec<f64>, points: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::WorkingColorSpace;
     use image::Rgb as Pixel;
+    use model::color::WorkingColorSpace;
 
     fn fit_curves(
         source: &Rgb32FImage,

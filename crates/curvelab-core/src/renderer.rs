@@ -7,14 +7,20 @@ use image::{Rgb32FImage, RgbImage};
 use rayon::prelude::*;
 
 use crate::{
-    bezier::PreparedBezier,
-    color::{PreparedRgb, is_monochrome},
-    diagnostics::Diagnostics,
-    geometry::apply_geometry,
-    gradients::apply_gradients,
+    diagnostics::Diagnostics, geometry::apply_geometry, gradients::apply_gradients,
     retouch::apply_retouches,
+};
+use model::{
+    bezier::PreparedBezier,
+    color::PreparedRgb,
     settings::{CurveInterpolation, CurveSet, DisplayColorSpace, Settings},
 };
+
+pub(crate) fn is_monochrome<T: PartialEq + Sync>(samples: &[T]) -> bool {
+    samples
+        .par_chunks_exact(3)
+        .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2])
+}
 
 /// Apply the color transform and Bézier curves to an already cropped image.
 pub fn render_curves(
@@ -130,9 +136,9 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::ColorTransform;
-    use crate::settings::{Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot};
     use image::Rgb;
+    use model::color::ColorTransform;
+    use model::settings::{Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot};
 
     #[test]
     fn identity_curve_preserves_linear_source_colors_after_geometry() {

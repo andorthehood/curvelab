@@ -5,12 +5,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use image::{Rgb, Rgb32FImage, imageops};
 
-use crate::{
-    heal::heal_patch,
-    saved_patch::apply_saved_patch,
-    settings::{RetouchMask, RetouchMode, RetouchOperation, RetouchSpot},
-    tiff_xmp::BigTableReader,
-};
+use crate::{heal::heal_patch, saved_patch::apply_saved_patch};
+use dng_tiff::BigTableReader;
+use model::settings::{RetouchMask, RetouchMode, RetouchOperation, RetouchSpot};
 
 /// Sample within the image edges, interpolating between pixel centers.
 /// A donor outside the image leaves the corresponding destination untouched.

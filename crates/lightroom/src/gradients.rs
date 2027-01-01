@@ -1,61 +1,22 @@
 //! Import Lightroom exposure corrections defined by a linear or radial gradient.
 
-use std::path::Path;
-
 use anyhow::{Context, Result, ensure};
 use roxmltree::Node;
 
-use crate::{
-    embedded::update_settings_from_xmp,
-    settings::{Gradient, GradientMask},
+use model::settings::{Gradient, GradientMask};
+
+use super::xmp::{
+    CRS, document_property, optional_bool, optional_number, required, required_number, resource,
+    sequence_items, structured_property,
 };
-
-use super::{
-    should_replace,
-    xmp::{
-        CRS, document_property, optional_bool, optional_number, required, required_number,
-        resource, sequence_items, structured_property,
-    },
-};
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct GradientMigration {
-    pub imported_linear: usize,
-    pub imported_radial: usize,
-    pub skipped_other: usize,
-    pub updated: bool,
-}
-
-/// Import active Lightroom linear and radial exposure gradients in source order.
-/// Empty and identical imports leave the existing settings intact.
-pub fn migrate_lightroom_gradients(path: &Path, force: bool) -> Result<GradientMigration> {
-    let mut result = GradientMigration::default();
-    let updated = update_settings_from_xmp(path, |_, rdf, settings| {
-        let parsed = parse_gradients(rdf)?;
-        for gradient in &parsed.gradients {
-            match gradient.mask {
-                GradientMask::Linear { .. } => result.imported_linear += 1,
-                GradientMask::Radial { .. } => result.imported_radial += 1,
-            }
-        }
-        result.skipped_other = parsed.skipped_other;
-        if !should_replace(&settings.gradients, &parsed.gradients, force, "gradients")? {
-            return Ok(false);
-        }
-        settings.gradients = parsed.gradients;
-        Ok(true)
-    })?;
-    result.updated = updated;
-    Ok(result)
-}
 
 #[derive(Default)]
-struct ParsedGradients {
-    gradients: Vec<Gradient>,
-    skipped_other: usize,
+pub struct ParsedGradients {
+    pub gradients: Vec<Gradient>,
+    pub skipped_other: usize,
 }
 
-fn parse_gradients(rdf: Node<'_, '_>) -> Result<ParsedGradients> {
+pub fn parse_gradients(rdf: Node<'_, '_>) -> Result<ParsedGradients> {
     let mut result = ParsedGradients::default();
     let Some(corrections) = document_property(rdf, "MaskGroupBasedCorrections")? else {
         return Ok(result);
@@ -200,7 +161,7 @@ fn parse_radial(mask: Node<'_, '_>, inverted: bool) -> Result<GradientMask> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lightroom::xmp::RDF;
+    use crate::xmp::RDF;
     use roxmltree::Document;
 
     const LINEAR: &str = r#"<r:li c:What="Mask/Gradient" c:MaskActive="true" c:MaskBlendMode="0" c:MaskInverted="false" c:MaskValue="1" c:ZeroX="0.344717" c:ZeroY="0.540372" c:FullX="-0.077359" c:FullY="0.537388"/>"#;

@@ -13,14 +13,13 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
 use tempfile::{Builder, TempPath};
 
-use crate::{
+use crate::{dng::decoded_dimensions, saved_patch::validate_saved_patch};
+use dng_tiff::{
+    BigTableReader, merge_bigtable_blocks, read_packet, read_packet_from, write_packet,
+};
+use model::{
     color::ColorTransform,
-    dng::decoded_dimensions,
-    saved_patch::validate_saved_patch,
     settings::{CurveSet, PatchMask, RetouchOperation, Settings},
-    tiff_xmp::{
-        BigTableReader, merge_bigtable_blocks, read_packet, read_packet_from, write_packet,
-    },
 };
 
 pub const NAMESPACE: &str = "https://github.com/andorthehood/curvelab/ns/1.0/";
@@ -656,7 +655,8 @@ fn rewrite_settings_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{color::ColorTransform, dng::load_dng, settings::CurveSet};
+    use crate::dng::load_dng;
+    use model::{color::ColorTransform, settings::CurveSet};
     use rawler::formats::tiff::{Value, writer::TiffWriter};
 
     fn fixture(path: &Path, xmp: Option<&[u8]>) {
@@ -699,7 +699,7 @@ mod tests {
     fn migration_settings() -> Settings {
         let mut settings = settings(1.0);
         let transform = &mut settings.color.transform;
-        transform.working_color_space = crate::color::WorkingColorSpace::AdobeRgb;
+        transform.working_color_space = model::color::WorkingColorSpace::AdobeRgb;
         transform.input_adjustment_matrix = [[0.9, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         settings
     }
@@ -840,10 +840,8 @@ mod tests {
 
     #[test]
     fn migrates_clones_atomically_and_preserves_other_settings_and_adobe_xmp() {
-        use crate::{
-            lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchOperation, RetouchSpot},
-        };
+        use crate::lightroom::migrate_lightroom_retouching;
+        use model::settings::{RetouchMask, RetouchOperation, RetouchSpot};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
@@ -901,10 +899,8 @@ mod tests {
 
     #[test]
     fn empty_migrations_preserve_manual_edits_even_when_forced() {
-        use crate::{
-            lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchOperation, RetouchSpot},
-        };
+        use crate::lightroom::migrate_lightroom_retouching;
+        use model::settings::{RetouchMask, RetouchOperation, RetouchSpot};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
@@ -923,8 +919,8 @@ mod tests {
             .retouches
             .push(RetouchOperation::Clone(spot.clone()));
         expected.retouches.push(RetouchOperation::Heal(spot));
-        expected.gradients.push(crate::settings::Gradient {
-            mask: crate::settings::GradientMask::Linear {
+        expected.gradients.push(model::settings::Gradient {
+            mask: model::settings::GradientMask::Linear {
                 zero: [0.8, 0.5],
                 full: [-0.1, 0.5],
             },
@@ -948,10 +944,8 @@ mod tests {
 
     #[test]
     fn migrates_mixed_retouching_in_source_order_and_replaces_atomically() {
-        use crate::{
-            lightroom::migrate_lightroom_retouching,
-            settings::{RetouchMask, RetouchOperation, RetouchSpot},
-        };
+        use crate::lightroom::migrate_lightroom_retouching;
+        use model::settings::{RetouchMask, RetouchOperation, RetouchSpot};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");
@@ -1043,10 +1037,9 @@ mod tests {
     #[test]
     fn patch_migration_reuses_binary_data_and_is_atomic_on_missing_references() {
         use crate::{
-            lightroom::migrate_lightroom_retouching,
-            saved_patch::fixture as patch_fixture,
-            settings::{PatchMask, RetouchMask, RetouchOperation, SavedPatch},
+            lightroom::migrate_lightroom_retouching, saved_patch::fixture as patch_fixture,
         };
+        use model::settings::{PatchMask, RetouchMask, RetouchOperation, SavedPatch};
 
         let (file, patch) = patch_fixture();
         let path = file.path();
@@ -1132,10 +1125,8 @@ mod tests {
 
     #[test]
     fn gradient_migration_preserves_other_settings_and_adobe_metadata() {
-        use crate::{
-            lightroom::migrate_lightroom_gradients,
-            settings::{Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot},
-        };
+        use crate::lightroom::migrate_lightroom_gradients;
+        use model::settings::{Gradient, GradientMask, RetouchMask, RetouchOperation, RetouchSpot};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scan.dng");

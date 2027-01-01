@@ -3,9 +3,28 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{bezier::PreparedBezier, color::ColorTransform, geometry::validate_geometry};
+use crate::{bezier::PreparedBezier, color::ColorTransform};
 
 pub const SETTINGS_VERSION: u32 = 1;
+
+pub fn validate_geometry(rotation: f64, crop: [f64; 4]) -> Result<()> {
+    ensure!(
+        rotation.is_finite(),
+        "Geometry rotation must be a finite number of degrees"
+    );
+    let [left, top, right, bottom] = crop;
+    ensure!(
+        crop.iter().all(|coordinate| coordinate.is_finite())
+            && 0.0 <= left
+            && left < right
+            && right <= 1.0
+            && 0.0 <= top
+            && top < bottom
+            && bottom <= 1.0,
+        "Geometry crop must be an ordered rectangle within [0, 1]"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +72,7 @@ impl CurveSet {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RetouchMode {
+pub enum RetouchMode {
     Clone,
     Heal,
 }
@@ -375,7 +394,7 @@ impl Settings {
         }
     }
 
-    pub(crate) fn validate_format(&self) -> Result<()> {
+    pub fn validate_format(&self) -> Result<()> {
         ensure!(
             self.version == SETTINGS_VERSION,
             "Unsupported settings version {}; expected {SETTINGS_VERSION}",

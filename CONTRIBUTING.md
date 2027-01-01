@@ -33,13 +33,18 @@ See the [runnable synthetic examples](README.md#try-the-synthetic-examples) to t
 
 The [`curvelab-cli` package](apps/cli/) builds the `curvelab` executable. Its [command modules](apps/cli/src/cli/) define arguments and workflows. The [CLI integration tests](apps/cli/tests/cli_workflow.rs) use [synthetic fixtures](apps/cli/tests/fixtures/).
 
+Three private crates can be built and tested independently of the native image libraries.
+
+- [`model`](crates/model/) defines the settings format, validation, Bézier curves and color transforms.
+- [`lightroom`](crates/lightroom/) translates Adobe XMP into model edits and reports skipped items.
+- [`dng_tiff`](crates/dng_tiff/) reads classic TIFF directories, XMP packets and BigTable blocks. Its writers operate on private DNG copies.
+
 The [`curvelab-core` library](crates/curvelab-core/) implements the processing pipeline.
 
 - [`fitting.rs`](crates/curvelab-core/src/fitting.rs) and [`fitting/`](crates/curvelab-core/src/fitting/) fit and simplify the editable tone curves.
-- [`settings.rs`](crates/curvelab-core/src/settings.rs) defines the embedded settings format and its validation.
 - [`renderer.rs`](crates/curvelab-core/src/renderer.rs) coordinates retouching, gradients, geometry, and tone curves.
-- [`lightroom.rs`](crates/curvelab-core/src/lightroom.rs) and [`lightroom/`](crates/curvelab-core/src/lightroom/) import Lightroom metadata.
-- [`dng.rs`](crates/curvelab-core/src/dng.rs), [`saved_patch.rs`](crates/curvelab-core/src/saved_patch.rs), [`tiff_xmp.rs`](crates/curvelab-core/src/tiff_xmp.rs), and [`embedded.rs`](crates/curvelab-core/src/embedded.rs) handle DNG image data, embedded patches, and settings storage.
+- [`lightroom.rs`](crates/curvelab-core/src/lightroom.rs) applies parsed edits and validates referenced patches against the locked DNG.
+- [`dng.rs`](crates/curvelab-core/src/dng.rs) and [`saved_patch.rs`](crates/curvelab-core/src/saved_patch.rs) decode images and embedded patches. [`embedded.rs`](crates/curvelab-core/src/embedded.rs) coordinates locking, settings verification and atomic replacement.
 
 The [README](README.md) describes the processing pipeline and the editable JSON format.
 
@@ -53,7 +58,7 @@ cargo fmt --all --check
 cargo test --workspace --release --locked
 ```
 
-To run just the library tests that match `lightroom`, use `cargo test -p curvelab-core --release --locked lightroom`.
+Run `cargo test -p model -p lightroom -p dng_tiff --release --locked` for the private crates. For the DNG migration tests, use `cargo test -p curvelab-core --release --locked embedded`.
 Run `cargo test -p curvelab-cli --release --locked --test cli_workflow` for the end-to-end CLI tests. The tests use small synthetic images and DNG fixtures, so you can work on CurveLab without a personal collection of DNG files.
 
 For a refactor, preserve the current rendered pixels and settings behavior. For a change to the image processing algorithms,

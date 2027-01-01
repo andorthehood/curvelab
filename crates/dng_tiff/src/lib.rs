@@ -1,8 +1,8 @@
-//! Read and update the classic TIFF document-level XMP tag (700).
+//! Read and update document-level XMP and BigTable data in classic TIFF DNGs.
 //!
-//! The writer operates only on a private DNG copy. Existing TIFF data and
-//! offsets are preserved; an expanded XMP packet or directory is appended
-//! rather than rebuilding the image container.
+//! Callers must pass a private, disposable DNG copy to the writers. These
+//! functions update the file in place and may leave a partial update on error.
+//! The caller owns locking, verification, synchronization and atomic replacement.
 
 use std::{
     collections::HashMap,
@@ -197,11 +197,14 @@ fn read_directory(file: &mut (impl Read + Seek)) -> Result<Directory> {
     })
 }
 
-pub(crate) fn read_packet(path: &Path) -> Result<Option<Vec<u8>>> {
+/// Read the root XMP packet (tag 700), returning `None` if the tag is absent.
+pub fn read_packet(path: &Path) -> Result<Option<Vec<u8>>> {
     read_packet_from(&mut File::open(path)?)
 }
 
-pub(crate) fn read_packet_from(file: &mut File) -> Result<Option<Vec<u8>>> {
+/// Read the root XMP packet from an open file, returning `None` if absent.
+/// This seeks from the start of the file and changes the handle's position.
+pub fn read_packet_from(file: &mut File) -> Result<Option<Vec<u8>>> {
     let directory = read_directory(file)?;
     directory
         .xmp
@@ -298,7 +301,7 @@ impl Directory {
 
 /// Validate a BigTable image's isolated TIFF directory before invoking the
 /// image decoder, which expects well-formed directory values.
-pub(crate) fn validate_image_table_tiff(data: &[u8]) -> Result<()> {
+pub fn validate_image_table_tiff(data: &[u8]) -> Result<()> {
     let directory = read_directory(&mut Cursor::new(data))?;
     ensure!(
         directory.next == [0; 4],
@@ -325,7 +328,7 @@ pub(crate) fn validate_image_table_tiff(data: &[u8]) -> Result<()> {
 }
 
 /// Keep the original file and its index open while reading referenced blocks on demand.
-pub(crate) struct BigTableReader {
+pub struct BigTableReader {
     file: File,
     directory: Directory,
     // Preserve duplicate-digest errors for referenced blocks only.
@@ -333,11 +336,15 @@ pub(crate) struct BigTableReader {
 }
 
 impl BigTableReader {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    /// Open a DNG for reading and load its BigTable index.
+    pub fn open(path: &Path) -> Result<Self> {
         Self::from_file(File::open(path)?)
     }
 
-    pub(crate) fn from_file(mut file: File) -> Result<Self> {
+    /// Load the index from an existing handle, such as a clone of a locked file.
+    /// Reads seek within the file and may change the position of cloned handles.
+    /// The caller must keep the file contents stable for the reader's lifetime.
+    pub fn from_file(mut file: File) -> Result<Self> {
         let directory = read_directory(&mut file)?;
         let entries = directory
             .read_big_table_records(&mut file)?
@@ -359,7 +366,9 @@ impl BigTableReader {
         })
     }
 
-    pub(crate) fn read_block(&mut self, reference: &str) -> Result<Vec<u8>> {
+    /// Read one block by its 32-digit hexadecimal digest. Missing, duplicate,
+    /// empty or out-of-range references are errors.
+    pub fn read_block(&mut self, reference: &str) -> Result<Vec<u8>> {
         let digest = parse_digest(reference)?;
         let record = self
             .records
@@ -377,7 +386,8 @@ impl BigTableReader {
         )
     }
 
-    pub(crate) fn read_blocks(&mut self, references: &[&str]) -> Result<Vec<Vec<u8>>> {
+    /// Read all referenced blocks into memory in the supplied order.
+    pub fn read_blocks(&mut self, references: &[&str]) -> Result<Vec<Vec<u8>>> {
         references
             .iter()
             .map(|reference| self.read_block(reference))
@@ -426,7 +436,8 @@ fn block_matches(file: &mut File, record: BigTableRecord, bytes: &[u8]) -> Resul
 /// Transfer referenced BigTable payloads into a private destination DNG copy.
 /// Existing blocks keep their original offsets. A replacement index and root
 /// directory are appended, leaving all other document bytes in place.
-pub(crate) fn merge_bigtable_blocks(path: &Path, blocks: &[(String, Vec<u8>)]) -> Result<bool> {
+/// Returns whether any new blocks were written. Discard the copy on error.
+pub fn merge_bigtable_blocks(path: &Path, blocks: &[(String, Vec<u8>)]) -> Result<bool> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let directory = read_directory(&mut file)?;
     let mut records = directory
@@ -636,7 +647,9 @@ fn append_directory(
     Ok(())
 }
 
-pub(crate) fn write_packet(path: &Path, packet: &[u8]) -> Result<()> {
+/// Replace or add the root XMP packet on a private DNG copy.
+/// The update is in place and non-atomic. Discard the copy on error.
+pub fn write_packet(path: &Path, packet: &[u8]) -> Result<()> {
     let count =
         u32::try_from(packet.len()).context("XMP packet exceeds classic TIFF's size limit")?;
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;

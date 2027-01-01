@@ -2,7 +2,7 @@
 
 A Rust CLI for recovering editable color and monochrome curves from linear DNGs and reference JPEGs. CurveLab infers rotation and crop from the images, fits curves in a selectable RGB working space (ProPhoto RGB by default), stores the edits in the DNG's XMP metadata, and exports at the cropped image's native resolution.
 
-The Cargo workspace contains the [`curvelab-cli` application](apps/cli/) and the [`curvelab-core` library](crates/curvelab-core/). The CLI uses the library for image processing and settings storage.
+The [`curvelab-cli` application](apps/cli/) uses [`curvelab-core`](crates/curvelab-core/) for image processing and DNG updates. Three private workspace crates handle [settings and color math](crates/model/), [Lightroom XMP parsing](crates/lightroom/), and [TIFF metadata and BigTable storage](crates/dng_tiff/).
 
 CurveLab currently accepts linear RGB and monochrome DNGs from scanners or cameras. Camera mosaic DNGs require demosaicing first; built-in demosaicing is a future addition.
 
