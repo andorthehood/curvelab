@@ -1,4 +1,4 @@
-//! Estimate a scan's crop and rotation from matching image features.
+//! Estimate an image’s crop and rotation from matching image features.
 
 use std::collections::HashMap;
 
@@ -11,7 +11,7 @@ use opencv::{
     prelude::*,
 };
 
-use crate::geometry::{resize_reference, resize_scan, rotation_canvas};
+use crate::geometry::{resize_reference, resize_source, rotation_canvas};
 
 const MAX_THUMBNAIL_EDGE: u32 = 1600;
 const MIN_INLIERS: usize = 12;
@@ -59,9 +59,9 @@ fn quantile(sorted: &[f32], probability: f64) -> f64 {
     }
 }
 
-fn negative_thumbnail(scan: &Rgb32FImage) -> Result<(RgbImage, [f64; 2])> {
-    let (width, height, scale) = thumbnail_dimensions(scan.width(), scan.height())?;
-    let thumbnail = resize_scan(scan, width, height)?;
+fn negative_thumbnail(source: &Rgb32FImage) -> Result<(RgbImage, [f64; 2])> {
+    let (width, height, scale) = thumbnail_dimensions(source.width(), source.height())?;
+    let thumbnail = resize_source(source, width, height)?;
     let mut low = [0.0; 3];
     let mut ranges = [0.0; 3];
     let mut values = Vec::with_capacity(width as usize * height as usize);
@@ -233,7 +233,7 @@ fn full_frame_rotation(
             })
             .collect(),
     );
-    // Keep the entire scan when the exact geometry agrees within three quarters
+    // Keep the entire source when the exact geometry agrees within three quarters
     // of a thumbnail pixel and is no more than half a pixel worse than the
     // unconstrained similarity. This avoids resampling from feature location noise.
     let supported = full_frame_residual * reference_scale <= 0.75
@@ -407,7 +407,7 @@ fn crop_from_similarity(
     let end = std::array::from_fn::<_, 2, _>(|axis| start[axis] + reference_size[axis] / fit.scale);
 
     // Shrink the estimated crop symmetrically if it extends a few pixels
-    // outside the actual scan, retaining the reference aspect ratio.
+    // outside the actual source, retaining the reference aspect ratio.
     let center = std::array::from_fn::<_, 2, _>(|axis| (start[axis] + end[axis]) / 2.0);
     let half_size = std::array::from_fn::<_, 2, _>(|axis| (end[axis] - start[axis]) / 2.0);
     let original_center = std::array::from_fn::<_, 2, _>(|axis| {
@@ -417,7 +417,7 @@ fn crop_from_similarity(
     ensure!(
         (0..2)
             .all(|axis| original_center[axis] > 0.0 && original_center[axis] < original_size[axis]),
-        "Could not register images: estimated crop is outside the scan"
+        "Could not register images: estimated crop is outside the image"
     );
     let extent = std::array::from_fn::<_, 2, _>(|axis| {
         matrix[0][axis].abs() * half_size[0] + matrix[1][axis].abs() * half_size[1]
@@ -429,7 +429,7 @@ fn crop_from_similarity(
     }
     ensure!(
         fraction >= 0.98,
-        "Could not register images: estimated crop extends too far outside the scan"
+        "Could not register images: estimated crop extends too far outside the image"
     );
     let crop = std::array::from_fn(|index| {
         let axis = index % 2;
@@ -445,8 +445,8 @@ fn crop_from_similarity(
 }
 
 /// Estimate rotation and normalized crop using only the two images' pixels.
-pub fn estimate_geometry(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(f64, [f64; 4])> {
-    let (mut source_thumb, source_scale) = negative_thumbnail(scan)?;
+pub fn estimate_geometry(source: &Rgb32FImage, reference: &RgbImage) -> Result<(f64, [f64; 4])> {
+    let (mut source_thumb, source_scale) = negative_thumbnail(source)?;
     let (width, height, target_scale) =
         thumbnail_dimensions(reference.width(), reference.height())?;
     let reference_thumb = resize_reference(reference, width, height)?;
@@ -458,15 +458,15 @@ pub fn estimate_geometry(scan: &Rgb32FImage, reference: &RgbImage) -> Result<(f6
     detector.set_contrast_threshold(0.01)?;
     let target = detect_features(&mut detector, &reference_thumb, target_scale)?;
     let mut register = |thumbnail: &RgbImage| -> Result<(Similarity, [f64; 4])> {
-        let source = detect_features(&mut detector, thumbnail, source_scale)?;
-        let matches = matched_points(&source, &target)?;
+        let features = detect_features(&mut detector, thumbnail, source_scale)?;
+        let matches = matched_points(&features, &target)?;
         let fit = similarity(
             &matches,
             reference_scale,
             reference_size,
-            [scan.width(), scan.height()],
+            [source.width(), source.height()],
         )?;
-        let crop = crop_from_similarity(scan.width(), scan.height(), reference_size, &fit)?;
+        let crop = crop_from_similarity(source.width(), source.height(), reference_size, &fit)?;
         Ok((fit, crop))
     };
 
@@ -533,21 +533,21 @@ mod tests {
         let same_aspect_crop = image::imageops::crop_imm(&positive, 54, 43, 432, 344).to_image();
 
         for inverted in [false, true] {
-            let scan = Rgb32FImage::from_fn(positive.width(), positive.height(), |x, y| {
+            let source = Rgb32FImage::from_fn(positive.width(), positive.height(), |x, y| {
                 let value = f32::from(positive.get_pixel(x, y)[0]) / 255.0;
                 image::Rgb([if inverted { 1.0 - value } else { value }; 3])
             });
-            let (rotation, crop) = estimate_geometry(&scan, &rotated).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &rotated).unwrap();
             assert_eq!(rotation, -90.0);
             assert_eq!(crop, [0.0, 0.0, 1.0, 1.0]);
 
-            let (rotation, crop) = estimate_geometry(&scan, &reference).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &reference).unwrap();
             assert!((rotation + 90.0).abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip(expected_crop) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
             }
 
-            let (rotation, crop) = estimate_geometry(&scan, &same_aspect_crop).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &same_aspect_crop).unwrap();
             assert!(rotation.abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip([0.1, 0.1, 0.9, 0.9]) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
@@ -557,8 +557,8 @@ mod tests {
 
     #[test]
     fn rejects_images_without_distinctive_features() {
-        let scan = Rgb32FImage::from_pixel(100, 100, image::Rgb([0.5; 3]));
+        let source = Rgb32FImage::from_pixel(100, 100, image::Rgb([0.5; 3]));
         let reference = RgbImage::from_pixel(100, 100, image::Rgb([128; 3]));
-        assert!(estimate_geometry(&scan, &reference).is_err());
+        assert!(estimate_geometry(&source, &reference).is_err());
     }
 }

@@ -11,8 +11,11 @@ use crate::{
 };
 
 use super::{
-    CRS, document_property, number, property, required, required_number, resource, sequence_items,
-    structured_property,
+    should_replace,
+    xmp::{
+        CRS, document_property, optional_bool, optional_number, required, required_number,
+        resource, sequence_items, structured_property,
+    },
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -36,13 +39,9 @@ pub fn migrate_lightroom_gradients(path: &Path, force: bool) -> Result<GradientM
             }
         }
         result.skipped_other = parsed.skipped_other;
-        if parsed.gradients.is_empty() || parsed.gradients == settings.gradients {
+        if !should_replace(&settings.gradients, &parsed.gradients, force, "gradients")? {
             return Ok(false);
         }
-        ensure!(
-            force || settings.gradients.is_empty(),
-            "CurveLab settings already contain different gradients; use --force to replace them"
-        );
         settings.gradients = parsed.gradients;
         Ok(true)
     })?;
@@ -76,21 +75,8 @@ fn parse_gradients(rdf: Node<'_, '_>) -> Result<ParsedGradients> {
     Ok(result)
 }
 
-fn optional_number(node: Node<'_, '_>, name: &str, default: f64) -> Result<f64> {
-    property(node, name)?.map_or(Ok(default), |value| number(value, name))
-}
-
 fn boolean(node: Node<'_, '_>, name: &str, default: bool) -> Result<bool> {
-    let Some(value) = property(node, name)? else {
-        return Ok(default);
-    };
-    if value.eq_ignore_ascii_case("true") {
-        Ok(true)
-    } else if value.eq_ignore_ascii_case("false") {
-        Ok(false)
-    } else {
-        anyhow::bail!("Invalid Lightroom gradient property {name}")
-    }
+    Ok(optional_bool(node, name, "Invalid Lightroom gradient property")?.unwrap_or(default))
 }
 
 fn is_gradient(kind: &str) -> bool {
@@ -132,8 +118,8 @@ fn parse_correction(correction: Node<'_, '_>) -> Result<Option<Gradient>> {
     let amount = required_number(correction, "CorrectionAmount")?;
     ensure!(amount >= 0.0, "Invalid Lightroom correction amount");
     require_exposure_only(correction)?;
-    // Both scanner references match Lightroom's LocalExposure2012 values at
-    // four scanner exposure stops per unit. Store the converted value in EV.
+    // Both reference scans match Lightroom's LocalExposure2012 values at
+    // four exposure stops per unit. Store the converted value in EV.
     let exposure_stops =
         4.0 * required_number(correction, "LocalExposure2012")? * amount * mask_value;
     let inverted = boolean(mask, "MaskInverted", false)?;
@@ -214,7 +200,7 @@ fn parse_radial(mask: Node<'_, '_>, inverted: bool) -> Result<GradientMask> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lightroom::RDF;
+    use crate::lightroom::xmp::RDF;
     use roxmltree::Document;
 
     const LINEAR: &str = r#"<r:li c:What="Mask/Gradient" c:MaskActive="true" c:MaskBlendMode="0" c:MaskInverted="false" c:MaskValue="1" c:ZeroX="0.344717" c:ZeroY="0.540372" c:FullX="-0.077359" c:FullY="0.537388"/>"#;

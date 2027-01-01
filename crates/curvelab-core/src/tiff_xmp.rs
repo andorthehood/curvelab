@@ -101,6 +101,24 @@ struct Directory {
     file_size: u64,
 }
 
+fn validate_range(
+    start: u64,
+    size: u64,
+    file_size: u64,
+    directory: std::ops::Range<u64>,
+) -> Result<()> {
+    let end = start.checked_add(size).context("TIFF block is too large")?;
+    ensure!(
+        start >= 8 && end <= file_size,
+        "Block extends beyond the TIFF data"
+    );
+    ensure!(
+        end <= directory.start || start >= directory.end,
+        "Block overlaps the TIFF root directory"
+    );
+    Ok(())
+}
+
 fn read_directory(file: &mut (impl Read + Seek)) -> Result<Directory> {
     let file_size = file.seek(SeekFrom::End(0))?;
     ensure!(
@@ -148,16 +166,13 @@ fn read_directory(file: &mut (impl Read + Seek)) -> Result<Directory> {
             let count = order.u32(entry[4..8].try_into()?);
             let value_offset = if count > 4 {
                 let value_offset = order.u32(entry[8..12].try_into()?);
-                let start = u64::from(value_offset);
-                let end = start + u64::from(count);
-                ensure!(
-                    start >= 8 && end <= file_size,
-                    "TIFF XMP packet extends beyond the file"
-                );
-                ensure!(
-                    end <= offset || start >= directory_end,
-                    "TIFF XMP packet overlaps the root directory"
-                );
+                validate_range(
+                    u64::from(value_offset),
+                    u64::from(count),
+                    file_size,
+                    offset..directory_end,
+                )
+                .context("Invalid TIFF XMP packet range")?;
                 Some(value_offset)
             } else {
                 None
@@ -183,48 +198,44 @@ fn read_directory(file: &mut (impl Read + Seek)) -> Result<Directory> {
 }
 
 pub(crate) fn read_packet(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut file = File::open(path)?;
-    let directory = read_directory(&mut file)?;
-    let Some(slot) = directory.xmp else {
-        return Ok(None);
-    };
-    let count = usize::try_from(slot.count).context("XMP packet is too large to read")?;
-    if let Some(offset) = slot.offset {
-        let mut packet = Vec::new();
-        packet
-            .try_reserve_exact(count)
-            .context("Could not allocate XMP packet")?;
-        packet.resize(count, 0);
-        file.seek(SeekFrom::Start(u64::from(offset)))?;
-        file.read_exact(&mut packet)?;
-        Ok(Some(packet))
-    } else {
-        Ok(Some(directory.entries[slot.index][8..8 + count].to_vec()))
-    }
+    read_packet_from(&mut File::open(path)?)
+}
+
+pub(crate) fn read_packet_from(file: &mut File) -> Result<Option<Vec<u8>>> {
+    let directory = read_directory(file)?;
+    directory
+        .xmp
+        .as_ref()
+        .map(|slot| {
+            directory
+                .read_payload(file, &directory.entries[slot.index], u64::from(slot.count))
+                .context("Cannot read TIFF XMP packet")
+        })
+        .transpose()
 }
 
 impl Directory {
     fn validate_block(&self, start: u64, size: u64) -> Result<()> {
         let directory_end = self.offset + 2 + self.entries.len() as u64 * 12 + 4;
-        let end = start + size;
-        ensure!(
-            start >= 8 && end <= self.file_size,
-            "Block extends beyond the TIFF data"
-        );
-        ensure!(
-            end <= self.offset || start >= directory_end,
-            "Block overlaps the TIFF root directory"
-        );
-        Ok(())
+        validate_range(start, size, self.file_size, self.offset..directory_end)
+    }
+
+    fn read_payload(&self, file: &mut File, entry: &[u8; 12], size: u64) -> Result<Vec<u8>> {
+        if size <= 4 {
+            Ok(entry[8..8 + size as usize].to_vec())
+        } else {
+            let offset = self.order.u32(entry[8..12].try_into()?);
+            self.read_block(file, u64::from(offset), size)
+        }
     }
 
     fn read_block(&self, file: &mut File, start: u64, size: u64) -> Result<Vec<u8>> {
         self.validate_block(start, size)?;
-        let count = usize::try_from(size).context("BigTable block is too large to read")?;
+        let count = usize::try_from(size).context("TIFF block is too large to read")?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(count)
-            .context("Could not allocate BigTable block")?;
+            .context("Could not allocate TIFF block")?;
         bytes.resize(count, 0);
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut bytes)?;
@@ -244,12 +255,7 @@ impl Directory {
         let count = u64::from(self.order.u32(entry[4..8].try_into()?));
         let size = count * if kind == LONG { 4 } else { 1 };
         ensure!(size > 0, "Empty TIFF BigTable tag {tag}");
-        if size <= 4 {
-            Ok(entry[8..8 + size as usize].to_vec())
-        } else {
-            let offset = self.order.u32(entry[8..12].try_into()?);
-            self.read_block(file, u64::from(offset), size)
-        }
+        self.read_payload(file, entry, size)
     }
 
     fn read_big_table_records(&self, file: &mut File) -> Result<Option<Vec<BigTableRecord>>> {
@@ -318,34 +324,65 @@ pub(crate) fn validate_image_table_tiff(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Read the original DNG BigTable image data by digest. No Adobe XMP is
-/// interpreted here, and the original binary data is never rewritten.
-pub(crate) fn read_bigtable_blocks(path: &Path, references: &[&str]) -> Result<Vec<Vec<u8>>> {
-    let mut file = File::open(path)?;
-    let directory = read_directory(&mut file)?;
-    let records = directory
-        .read_big_table_records(&mut file)?
-        .context("Missing TIFF BigTable index")?;
+/// Keep the original file and its index open while reading referenced blocks on demand.
+pub(crate) struct BigTableReader {
+    file: File,
+    directory: Directory,
+    // Preserve duplicate-digest errors for referenced blocks only.
+    records: HashMap<Digest, Option<BigTableRecord>>,
+}
 
-    references
-        .iter()
-        .map(|reference| {
-            let digest = parse_digest(reference)?;
-            let mut matches = records.iter().filter(|record| record.digest == digest);
-            let record = matches.next().with_context(|| {
-                format!("Embedded DNG BigTable digest {reference} was not found")
-            })?;
-            ensure!(
-                matches.next().is_none(),
-                "Duplicate embedded DNG BigTable digest {reference}"
-            );
-            ensure!(
-                record.size > 0,
-                "Empty embedded DNG BigTable block {reference}"
-            );
-            directory.read_block(&mut file, u64::from(record.offset), u64::from(record.size))
+impl BigTableReader {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::from_file(File::open(path)?)
+    }
+
+    pub(crate) fn from_file(mut file: File) -> Result<Self> {
+        let directory = read_directory(&mut file)?;
+        let entries = directory
+            .read_big_table_records(&mut file)?
+            .context("Missing TIFF BigTable index")?;
+        let mut records = HashMap::new();
+        records
+            .try_reserve(entries.len())
+            .context("Could not allocate TIFF BigTable digest lookup")?;
+        for entry in entries {
+            records
+                .entry(entry.digest)
+                .and_modify(|record| *record = None)
+                .or_insert(Some(entry));
+        }
+        Ok(Self {
+            file,
+            directory,
+            records,
         })
-        .collect()
+    }
+
+    pub(crate) fn read_block(&mut self, reference: &str) -> Result<Vec<u8>> {
+        let digest = parse_digest(reference)?;
+        let record = self
+            .records
+            .get(&digest)
+            .with_context(|| format!("Embedded DNG BigTable digest {reference} was not found"))?
+            .with_context(|| format!("Duplicate embedded DNG BigTable digest {reference}"))?;
+        ensure!(
+            record.size > 0,
+            "Empty embedded DNG BigTable block {reference}"
+        );
+        self.directory.read_block(
+            &mut self.file,
+            u64::from(record.offset),
+            u64::from(record.size),
+        )
+    }
+
+    pub(crate) fn read_blocks(&mut self, references: &[&str]) -> Result<Vec<Vec<u8>>> {
+        references
+            .iter()
+            .map(|reference| self.read_block(reference))
+            .collect()
+    }
 }
 
 fn aligned_end(offset: u64) -> u64 {
@@ -616,7 +653,7 @@ pub(crate) fn write_packet(path: &Path, packet: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    const RAW: &[u8] = b"unchanged scanner sample bytes and preview data";
+    const RAW: &[u8] = b"unchanged DNG sample bytes and preview data";
     const ROOT: u64 = 128;
     const NEXT: u32 = 96;
     const DIGEST_A: &str = "0123456789abcdef0123456789abcdef";
@@ -683,6 +720,20 @@ mod tests {
     }
 
     #[test]
+    fn cached_index_reads_multiple_blocks_from_the_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.dng");
+        fixture(&path, ByteOrder::Big, None);
+        merge_bigtable_blocks(&path, &[block(DIGEST_A, b"one"), block(DIGEST_B, b"two")]).unwrap();
+        let mut reader = BigTableReader::open(&path).unwrap();
+        assert_eq!(reader.read_block(DIGEST_A).unwrap(), b"one");
+        std::fs::rename(&path, dir.path().join("original.dng")).unwrap();
+        fixture(&path, ByteOrder::Big, None);
+        assert_eq!(reader.read_block(DIGEST_B).unwrap(), b"two");
+        assert!(reader.read_block(DIGEST_C).is_err());
+    }
+
+    #[test]
     fn creates_and_merges_bigtable_preserving_original_document() {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let dir = tempfile::tempdir().unwrap();
@@ -695,7 +746,10 @@ mod tests {
             let a = block(DIGEST_A, b"first patch payload");
             assert!(merge_bigtable_blocks(&path, std::slice::from_ref(&a)).unwrap());
             assert_eq!(
-                read_bigtable_blocks(&path, &[DIGEST_A]).unwrap(),
+                BigTableReader::open(&path)
+                    .unwrap()
+                    .read_blocks(&[DIGEST_A])
+                    .unwrap(),
                 vec![a.1.clone()]
             );
             let single = std::fs::read(&path).unwrap();
@@ -741,7 +795,10 @@ mod tests {
             assert_eq!(records[0].offset, first_record.offset);
             assert_eq!(records[0].size, first_record.size);
             assert_eq!(
-                read_bigtable_blocks(&path, &[DIGEST_C, DIGEST_A, DIGEST_B]).unwrap(),
+                BigTableReader::open(&path)
+                    .unwrap()
+                    .read_blocks(&[DIGEST_C, DIGEST_A, DIGEST_B])
+                    .unwrap(),
                 vec![c.1.clone(), a.1.clone(), b.1.clone()]
             );
             assert!(!merge_bigtable_blocks(&path, &[a, b, c]).unwrap());

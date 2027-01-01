@@ -2,8 +2,7 @@
 
 use super::{Curves, Rgb, optimize};
 use crate::{
-    bezier::PreparedBezier,
-    color::{ColorTransform, oklab, srgb_to_oklab},
+    color::{ColorTransform, PreparedRgb, oklab, srgb_to_oklab},
     settings::CurveSet,
 };
 use anyhow::{Result, ensure};
@@ -237,11 +236,11 @@ struct Samples {
 }
 
 impl Samples {
-    fn new(scan: &Rgb32FImage, reference: &RgbImage, trim: f64) -> Result<Self> {
+    fn new(source: &Rgb32FImage, reference: &RgbImage, trim: f64) -> Result<Self> {
         // Look at a larger uniform pool to estimate color frequencies and
         // choose representative pairs. Only MAX_SAMPLES enter the fit loss.
         let (source, encoded) = optimize::sample_pairs(
-            scan,
+            source,
             reference,
             trim,
             optimize::MAX_SAMPLES * CANDIDATE_POOL_MULTIPLIER,
@@ -316,22 +315,17 @@ impl Samples {
     fn deltas(&self, state: &State) -> Option<Vec<Rgb>> {
         // prepare() validates the input adjustment and retains the standard
         // output inverse. Invalid trial matrices or curves are discarded.
-        let transform = state.transform.prepare().ok()?;
-        let curves = [
-            PreparedBezier::new(&state.curves[0]).ok()?,
-            PreparedBezier::new(&state.curves[1]).ok()?,
-            PreparedBezier::new(&state.curves[2]).ok()?,
-        ];
+        let curves = PreparedRgb::new(
+            state.transform.prepare().ok()?,
+            state.curves.each_ref().map(Vec::as_slice),
+        )
+        .ok()?;
         let delta: Vec<_> = self
             .source
             .iter()
             .zip(&self.target)
             .map(|(&source, &target)| {
-                let working = transform.to_working_rgb(source);
-                let mapped =
-                    std::array::from_fn(|channel| curves[channel].evaluate(working[channel]));
-                let actual =
-                    oklab(transform.from_working_linear_rgb(mapped)).map(|value| value * 100.0);
+                let actual = oklab(curves.linear_srgb(source)).map(|value| value * 100.0);
                 std::array::from_fn(|i| actual[i] - target[i])
             })
             .collect();
@@ -563,7 +557,7 @@ fn refine(mut state: State, objective: &Objective<'_>, layout: &Layout) -> State
 /// Propose a moderately and a strongly color-balanced joint fit. The caller
 /// compares the rendered previews with the original curve-only result.
 pub(super) fn candidates(
-    scan: &Rgb32FImage,
+    source: &Rgb32FImage,
     reference: &RgbImage,
     trim: f64,
     transform: &ColorTransform,
@@ -588,7 +582,7 @@ pub(super) fn candidates(
         return Ok(Vec::new());
     }
     let layout = Layout::new(&state)?;
-    let samples = Samples::new(scan, reference, trim)?;
+    let samples = Samples::new(source, reference, trim)?;
     let mut candidates = Vec::with_capacity(2);
     for balance in [0.30, 0.75] {
         state = refine(state, &Objective::new(&samples, balance), &layout);
@@ -600,18 +594,19 @@ pub(super) fn candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bezier::PreparedBezier;
     use image::Rgb as Pixel;
 
     #[test]
     fn color_stratified_samples_are_deterministic_and_bounded() {
-        let scan = Rgb32FImage::from_fn(160, 100, |x, y| {
+        let source = Rgb32FImage::from_fn(160, 100, |x, y| {
             Pixel([x as f32 / 160.0, y as f32 / 100.0, 0.4])
         });
         let reference = RgbImage::from_fn(160, 100, |x, y| {
             Pixel([x as u8, y as u8, ((x + y) % 256) as u8])
         });
-        let a = Samples::new(&scan, &reference, 0.0).unwrap();
-        let b = Samples::new(&scan, &reference, 0.0).unwrap();
+        let a = Samples::new(&source, &reference, 0.0).unwrap();
+        let b = Samples::new(&source, &reference, 0.0).unwrap();
         assert_eq!(a.source.len(), optimize::MAX_SAMPLES);
         assert_eq!(a.source, b.source);
         assert_eq!(a.target, b.target);
@@ -629,7 +624,7 @@ mod tests {
 
     #[test]
     fn fits_independent_input_matrix_with_unequal_monotone_curves() {
-        let scan = Rgb32FImage::from_fn(20, 20, |x, y| {
+        let source = Rgb32FImage::from_fn(20, 20, |x, y| {
             Pixel([
                 0.04 + x as f32 * 0.036,
                 0.05 + y as f32 * 0.031,
@@ -658,23 +653,34 @@ mod tests {
         let prepared_curves = points
             .each_ref()
             .map(|points| PreparedBezier::new(points).unwrap());
-        let reference = RgbImage::from_fn(scan.width(), scan.height(), |x, y| {
-            let input = prepared.to_working_rgb(scan.get_pixel(x, y).0.map(f64::from));
+        let reference = RgbImage::from_fn(source.width(), source.height(), |x, y| {
+            let input = prepared.to_working_rgb(source.get_pixel(x, y).0.map(f64::from));
             let mapped = std::array::from_fn(|c| prepared_curves[c].evaluate(input[c]));
             Pixel(
                 prepared
                     .from_working_rgb(mapped)
-                    .map(|v| (v * 255.0).round() as u8),
+                    .map(|v| (v * 255.0).round_ties_even() as u8),
             )
         });
         let [red, green, blue] = points.clone();
         let curves = CurveSet::rgb(red, green, blue);
+        let settings = crate::settings::Settings::new(
+            0.0,
+            [0.0, 0.0, 1.0, 1.0],
+            desired.clone(),
+            curves.clone(),
+        );
+        assert_eq!(
+            crate::renderer::render_curves(&source, &settings).unwrap(),
+            reference
+        );
         let error = |transform: &ColorTransform, curves: Curves| {
             let transform = transform.prepare().unwrap();
             let curves = curves
                 .each_ref()
                 .map(|points| PreparedBezier::new(points).unwrap());
-            scan.pixels()
+            source
+                .pixels()
                 .zip(reference.pixels())
                 .map(|(input, target)| {
                     let working = transform.to_working_rgb(input.0.map(f64::from));
@@ -687,10 +693,10 @@ mod tests {
                         .sum::<f64>()
                 })
                 .sum::<f64>()
-                / scan.as_raw().len() as f64
+                / source.as_raw().len() as f64
         };
         let before = error(&base, points.clone());
-        let fitted = candidates(&scan, &reference, 0.0, &base, &curves).unwrap();
+        let fitted = candidates(&source, &reference, 0.0, &base, &curves).unwrap();
         assert_eq!(fitted.len(), 2);
         let mut best = before;
         for (fit, transform) in fitted {
@@ -757,13 +763,13 @@ mod tests {
 
     #[test]
     fn monochrome_proposes_no_matrix_fit() {
-        let scan = Rgb32FImage::new(2, 2);
+        let source = Rgb32FImage::new(2, 2);
         let reference = RgbImage::new(2, 2);
         let base = ColorTransform::prophoto();
         let points = vec![[0.0, 0.0], [1.0, 1.0]];
         let gray = CurveSet::monochrome(points);
         assert!(
-            candidates(&scan, &reference, 0.0, &base, &gray)
+            candidates(&source, &reference, 0.0, &base, &gray)
                 .unwrap()
                 .is_empty()
         );

@@ -55,54 +55,64 @@ impl Default for FitOptions {
     }
 }
 
+impl FitOptions {
+    /// Validate numeric fitting options before processing either input.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (2..=1024).contains(&self.points),
+            "--points must be between 2 and 1024"
+        );
+        ensure!(
+            (0.0..0.5).contains(&self.trim),
+            "--trim must be at least 0 and less than 0.5"
+        );
+        ensure!(
+            self.max_control_points != Some(1),
+            "--max-control-points must be 0 or at least 2"
+        );
+        ensure!(
+            self.downsample.is_finite() && self.downsample >= 1.0,
+            "--downsample must be finite and at least 1"
+        );
+        Ok(())
+    }
+}
+
 /// Fit editable curves and, for RGB fitting, refine the relative
 /// input color matrix. A matrix candidate is accepted only when the rendered
 /// preview improves on the curve-only fit without increasing either RGB or
 /// perceptual error.
 /// Monochrome fitting uses the supplied transform unchanged.
-/// The scan and reference must have the same geometry and contain normalized
+/// The source image and reference must have the same geometry and contain normalized
 /// linear RGB and display-encoded sRGB, respectively.
 pub fn fit(
-    scan: &Rgb32FImage,
+    source: &Rgb32FImage,
     reference: &RgbImage,
     options: &FitOptions,
 ) -> Result<(CurveSet, ColorTransform)> {
+    options.validate()?;
     let FitOptions {
         points,
         trim,
-        max_control_points,
         downsample,
         ref color_transform,
         ..
     } = *options;
 
     ensure!(
-        (2..=1024).contains(&points),
-        "Fitting requires 2 to 1024 sample points"
-    );
-    ensure!(
-        (0.0..0.5).contains(&trim),
-        "Trim must be at least 0 and less than 0.5"
-    );
-    ensure!(
-        max_control_points != Some(1),
-        "A curve requires at least two control points"
-    );
-    ensure!(
-        downsample.is_finite() && downsample >= 1.0,
-        "Downsample factor must be finite and at least 1"
-    );
-    ensure!(
-        scan.width() > 0 && scan.height() > 0 && reference.width() > 0 && reference.height() > 0,
+        source.width() > 0
+            && source.height() > 0
+            && reference.width() > 0
+            && reference.height() > 0,
         "Cannot fit empty images"
     );
 
     let working = color_transform.prepare()?;
-    let dense = initial_curves(scan, reference, points, trim, &working)?;
-    let (optimizer_scan, optimizer_reference) = optimizer_pair(scan, reference, downsample)?;
-    let curves = fit_curve_baseline(
-        scan,
-        &optimizer_scan,
+    let dense = initial_curves(source, reference, points, trim, &working)?;
+    let (optimizer_source, optimizer_reference) = optimizer_pair(source, reference, downsample)?;
+    let (curves, baseline_preview) = fit_curve_baseline(
+        source,
+        &optimizer_source,
         &optimizer_reference,
         &dense,
         options,
@@ -113,28 +123,35 @@ pub fn fit(
     }
 
     let candidates = adjustment::candidates(
-        &optimizer_scan,
+        &optimizer_source,
         &optimizer_reference,
         trim,
         color_transform,
         &curves,
     )?;
-    drop(optimizer_scan);
+    drop(optimizer_source);
     drop(optimizer_reference);
-    choose_matrix_fit(scan, reference, curves, color_transform.clone(), candidates)
+    choose_matrix_fit(
+        source,
+        reference,
+        curves,
+        color_transform.clone(),
+        baseline_preview,
+        candidates,
+    )
 }
 
 /// Choose the fewest curve anchors whose preview meets the calibrated
 /// worst-channel tolerance. No ceiling allows all sampled points; zero
 /// explicitly retains the dense curves.
 fn fit_curve_baseline(
-    scan: &Rgb32FImage,
-    optimizer_scan: &Rgb32FImage,
+    source: &Rgb32FImage,
+    optimizer_source: &Rgb32FImage,
     optimizer_reference: &RgbImage,
     dense: &CurveSet,
     options: &FitOptions,
     working: &PreparedTransform,
-) -> Result<CurveSet> {
+) -> Result<(CurveSet, Option<RgbImage>)> {
     let FitOptions {
         trim,
         max_control_points,
@@ -142,24 +159,17 @@ fn fit_curve_baseline(
         ref color_transform,
         ..
     } = *options;
-    let fit = |limit| {
-        finish_fit(
-            optimizer_scan,
-            optimizer_reference,
-            dense,
-            trim,
-            limit,
-            working,
-        )
-    };
+    let mut prepared =
+        PreparedFit::new(optimizer_source, optimizer_reference, dense, trim, working)?;
+    let mut fit = |limit| prepared.finish(limit, working);
 
     if max_control_points == Some(0) {
-        return Ok(fit(0)?.curves);
+        return Ok((fit(0)?.curves, None));
     }
     let dense_count = largest_curve(dense);
     let maximum = max_control_points.unwrap_or(dense_count).min(dense_count);
     if maximum == 2 {
-        return Ok(fit(2)?.curves);
+        return Ok((fit(2)?.curves, None));
     }
 
     let limits = baseline_limits(maximum, max_control_points.is_none());
@@ -177,9 +187,9 @@ fn fit_curve_baseline(
     let baseline = fitted[&baseline_limit].clone();
     let baseline_count = largest_curve(&baseline);
     if baseline_count == 2 {
-        return Ok(baseline);
+        return Ok((baseline, None));
     }
-    let baseline_preview = preview(scan, &baseline, color_transform)?;
+    let baseline_preview = preview(source, &baseline, color_transform)?;
 
     // A richer fit can differ from six even when its reference score improves.
     // Reductions below six must also preserve the calibrated six-point preview.
@@ -190,7 +200,7 @@ fn fit_curve_baseline(
             entry.insert(fit(CALIBRATION_CONTROL_POINTS)?.curves);
         }
         Some(preview(
-            scan,
+            source,
             &fitted[&CALIBRATION_CONTROL_POINTS],
             color_transform,
         )?)
@@ -203,7 +213,7 @@ fn fit_curve_baseline(
             Some(curves) => curves,
             None => fit(limit)?.curves,
         };
-        let candidate_preview = preview(scan, &candidate, color_transform)?;
+        let candidate_preview = preview(source, &candidate, color_transform)?;
         if maximum_channel_difference(&candidate_preview, &baseline_preview) > tolerance {
             continue;
         }
@@ -213,24 +223,28 @@ fn fit_curve_baseline(
         {
             continue;
         }
-        return Ok(candidate);
+        return Ok((candidate, Some(candidate_preview)));
     }
-    Ok(baseline)
+    Ok((baseline, Some(baseline_preview)))
 }
 
 /// Use the same native-to-preview rendering as adaptive anchor selection,
 /// checking displayed colors after resampling instead of pointwise sample loss.
 fn choose_matrix_fit(
-    scan: &Rgb32FImage,
+    source: &Rgb32FImage,
     reference: &RgbImage,
     curves: CurveSet,
     transform: ColorTransform,
+    baseline_preview: Option<RgbImage>,
     candidates: Vec<(CurveSet, ColorTransform)>,
 ) -> Result<(CurveSet, ColorTransform)> {
     if candidates.is_empty() {
         return Ok((curves, transform));
     }
-    let baseline = preview(scan, &curves, &transform)?;
+    let baseline = match baseline_preview {
+        Some(image) => image,
+        None => preview(source, &curves, &transform)?,
+    };
     let target = if reference.dimensions() == baseline.dimensions() {
         Cow::Borrowed(reference)
     } else {
@@ -240,15 +254,20 @@ fn choose_matrix_fit(
             baseline.height(),
         )?)
     };
-    let reference_error = preview_error(&baseline, &target);
+    let target_lab: Vec<_> = target
+        .as_raw()
+        .par_chunks_exact(3)
+        .map(|pixel| srgb8_to_oklab([pixel[0], pixel[1], pixel[2]]))
+        .collect();
+    let reference_error = preview_error(&baseline, &target, &target_lab);
     let mut best_error = reference_error;
     let mut best = (curves, transform);
     for (curves, transform) in candidates {
         if curves == best.0 && transform == best.1 {
             continue;
         }
-        let candidate = preview(scan, &curves, &transform)?;
-        let error = preview_error(&candidate, &target);
+        let candidate = preview(source, &curves, &transform)?;
+        let error = preview_error(&candidate, &target, &target_lab);
         if error.improves(reference_error) && error.prefers(best_error) {
             best_error = error;
             best = (curves, transform);
@@ -275,7 +294,7 @@ impl PreviewError {
     }
 }
 
-fn preview_error(image: &RgbImage, reference: &RgbImage) -> PreviewError {
+fn preview_error(image: &RgbImage, reference: &RgbImage, target_lab: &[Rgb]) -> PreviewError {
     assert_eq!(image.dimensions(), reference.dimensions());
     let lab = |rgb: &[u8]| srgb8_to_oklab([rgb[0], rgb[1], rgb[2]]);
     // Sum fixed-size chunks in order to make near-tie comparisons reproducible.
@@ -283,17 +302,21 @@ fn preview_error(image: &RgbImage, reference: &RgbImage) -> PreviewError {
         .as_raw()
         .par_chunks(512 * 3)
         .zip(reference.as_raw().par_chunks(512 * 3))
-        .map(|(actual, target)| {
+        .zip(target_lab.par_chunks(512))
+        .map(|((actual, target), target_lab)| {
             let mut rgb = 0u64;
             let mut perceptual = 0.0;
-            for (actual, target) in actual.chunks_exact(3).zip(target.chunks_exact(3)) {
+            for ((actual, target), &b) in actual
+                .chunks_exact(3)
+                .zip(target.chunks_exact(3))
+                .zip(target_lab)
+            {
                 rgb += actual
                     .iter()
                     .zip(target)
                     .map(|(&a, &b)| u64::from(a.abs_diff(b)))
                     .sum::<u64>();
                 let a = lab(actual);
-                let b = lab(target);
                 perceptual += a
                     .iter()
                     .zip(b)
@@ -319,20 +342,20 @@ fn preview_error(image: &RgbImage, reference: &RgbImage) -> PreviewError {
 /// Prepare the optimizer's sampling images once per fit, preserving the
 /// original images for paired curve initialization and preview comparisons.
 fn optimizer_pair<'a>(
-    scan: &'a Rgb32FImage,
+    source: &'a Rgb32FImage,
     reference: &'a RgbImage,
     downsample: f64,
 ) -> Result<(Cow<'a, Rgb32FImage>, Cow<'a, RgbImage>)> {
     if downsample == 1.0 {
-        return Ok((Cow::Borrowed(scan), Cow::Borrowed(reference)));
+        return Ok((Cow::Borrowed(source), Cow::Borrowed(reference)));
     }
-    let edge = scan
+    let edge = source
         .width()
-        .max(scan.height())
+        .max(source.height())
         .min(reference.width().max(reference.height()));
     let max_edge = (f64::from(edge) / downsample).round_ties_even().max(1.0) as u32;
-    let (scan, reference) = resize_pair(scan, reference, max_edge)?;
-    Ok((Cow::Owned(scan), Cow::Owned(reference)))
+    let (source, reference) = resize_pair(source, reference, max_edge)?;
+    Ok((Cow::Owned(source), Cow::Owned(reference)))
 }
 
 /// Optimizer scores can regress with additional anchors. Sample several rich
@@ -365,7 +388,7 @@ fn largest_curve(curves: &CurveSet) -> usize {
 /// Render at the native cropped size first, then compare the same 8-bit
 /// sRGB preview regardless of the requested JPEG quality.
 fn preview(
-    scan: &Rgb32FImage,
+    source: &Rgb32FImage,
     curves: &CurveSet,
     color_transform: &ColorTransform,
 ) -> Result<RgbImage> {
@@ -375,7 +398,7 @@ fn preview(
         color_transform.clone(),
         curves.clone(),
     );
-    let image = render_curves(scan, &settings)?;
+    let image = render_curves(source, &settings)?;
     if image.width() <= PREVIEW_WIDTH {
         return Ok(image);
     }
@@ -396,15 +419,15 @@ fn maximum_channel_difference(left: &RgbImage, right: &RgbImage) -> u8 {
 }
 
 fn initial_curves(
-    scan: &Rgb32FImage,
+    source: &Rgb32FImage,
     reference: &RgbImage,
     points: usize,
     trim: f64,
     working: &PreparedTransform,
 ) -> Result<CurveSet> {
-    if is_monochrome(scan.as_raw()) && is_monochrome(reference.as_raw()) {
+    if is_monochrome(source.as_raw()) && is_monochrome(reference.as_raw()) {
         let (source, target) = paired_samples(
-            scan,
+            source,
             reference,
             trim,
             |pixel| working.to_working_gray(f64::from(pixel[0])),
@@ -415,7 +438,7 @@ fn initial_curves(
     }
 
     let (source, target) = paired_samples(
-        scan,
+        source,
         reference,
         trim,
         |p| working.to_working_rgb([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]),
@@ -445,43 +468,83 @@ struct FittedCurves {
     score: f64,
 }
 
-/// Independently simplify and refine each requested limit from the same
-/// initial dense curves, as in a fit with a fixed maximum.
-fn finish_fit(
-    scan: &Rgb32FImage,
-    reference: &RgbImage,
-    dense: &CurveSet,
-    trim: f64,
-    limit: usize,
-    working: &PreparedTransform,
-) -> Result<FittedCurves> {
-    let simplify = |curve: &[Point]| {
+/// Keep the dense curves and immutable samples across candidate requests.
+struct PreparedCurve<'a> {
+    dense: &'a [Point],
+    simplifier: simplify::Simplifier,
+}
+
+impl<'a> PreparedCurve<'a> {
+    fn new(dense: &'a [Point]) -> Self {
+        Self {
+            dense,
+            simplifier: simplify::Simplifier::new(dense),
+        }
+    }
+
+    fn anchors(&mut self, limit: usize) -> Result<Vec<Point>> {
         if limit == 0 {
-            Ok(curve.to_vec())
+            Ok(self.dense.to_vec())
         } else {
-            simplify::simplify(curve, limit)
+            self.simplifier.simplify(limit)
         }
-    };
-    let (curves, score) = match dense {
-        CurveSet::Monochrome { gray, .. } => {
-            let mut gray = simplify(gray)?;
-            let score = optimize::refine_gray(scan, reference, &mut gray, trim, working)?;
-            (CurveSet::monochrome(gray), score)
-        }
-        CurveSet::Rgb {
-            red, green, blue, ..
-        } => {
-            let channels = [red, green, blue]
-                .into_par_iter()
-                .map(|curve| simplify(curve))
-                .collect::<Result<Vec<_>>>()?;
-            let mut channels: Curves = channels.try_into().expect("Exactly three RGB channels");
-            let score = optimize::refine(scan, reference, &mut channels, trim, working)?;
-            let [red, green, blue] = channels;
-            (CurveSet::rgb(red, green, blue), score)
-        }
-    };
-    Ok(FittedCurves { curves, score })
+    }
+}
+
+enum PreparedFit<'a> {
+    Monochrome {
+        curve: PreparedCurve<'a>,
+        samples: optimize::GraySamples,
+    },
+    Rgb {
+        curves: [PreparedCurve<'a>; 3],
+        samples: optimize::RgbSamples,
+    },
+}
+
+impl<'a> PreparedFit<'a> {
+    fn new(
+        source: &Rgb32FImage,
+        reference: &RgbImage,
+        dense: &'a CurveSet,
+        trim: f64,
+        working: &PreparedTransform,
+    ) -> Result<Self> {
+        Ok(match dense {
+            CurveSet::Monochrome { gray, .. } => Self::Monochrome {
+                curve: PreparedCurve::new(gray),
+                samples: optimize::GraySamples::new(source, reference, trim, working)?,
+            },
+            CurveSet::Rgb {
+                red, green, blue, ..
+            } => Self::Rgb {
+                curves: [red, green, blue].map(|curve| PreparedCurve::new(curve)),
+                samples: optimize::RgbSamples::new(source, reference, trim, working)?,
+            },
+        })
+    }
+
+    /// Refine independent copies so earlier candidates cannot affect later ones.
+    fn finish(&mut self, limit: usize, working: &PreparedTransform) -> Result<FittedCurves> {
+        let (curves, score) = match self {
+            Self::Monochrome { curve, samples } => {
+                let mut gray = curve.anchors(limit)?;
+                let score = samples.refine(&mut gray, working)?;
+                (CurveSet::monochrome(gray), score)
+            }
+            Self::Rgb { curves, samples } => {
+                let channels = curves
+                    .par_iter_mut()
+                    .map(|curve| curve.anchors(limit))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut channels: Curves = channels.try_into().expect("Exactly three RGB channels");
+                let score = samples.refine(&mut channels, working)?;
+                let [red, green, blue] = channels;
+                (CurveSet::rgb(red, green, blue), score)
+            }
+        };
+        Ok(FittedCurves { curves, score })
+    }
 }
 
 /// Crop fractional margins while avoiding a full-image copy for zero trim.
@@ -511,13 +574,13 @@ where
 }
 
 fn paired_samples<T: Send>(
-    scan: &Rgb32FImage,
+    source: &Rgb32FImage,
     reference: &RgbImage,
     trim: f64,
     source_transform: impl Fn(&[f32]) -> T + Send + Sync,
     target_transform: impl Fn(&[u8]) -> T + Send + Sync,
 ) -> Result<(Vec<T>, Vec<T>)> {
-    let source = trim_edges(scan, trim);
+    let source = trim_edges(source, trim);
     let target = trim_edges(reference, trim);
     let (source, target) = resize_pair(&source, &target, MAX_PAIRED_EDGE)?;
     let source = source
@@ -671,11 +734,11 @@ mod tests {
     use image::Rgb as Pixel;
 
     fn fit_curves(
-        scan: &Rgb32FImage,
+        source: &Rgb32FImage,
         reference: &RgbImage,
         options: &FitOptions,
     ) -> Result<CurveSet> {
-        fit(scan, reference, options).map(|(curves, _)| curves)
+        fit(source, reference, options).map(|(curves, _)| curves)
     }
 
     #[test]
@@ -724,7 +787,7 @@ mod tests {
 
     #[test]
     fn matrix_candidate_is_accepted_or_rejected_on_the_rendered_preview() {
-        let scan = Rgb32FImage::from_fn(16, 8, |x, y| {
+        let source = Rgb32FImage::from_fn(16, 8, |x, y| {
             Pixel([
                 0.1 + x as f32 * 0.04,
                 0.2 + y as f32 * 0.06,
@@ -736,22 +799,24 @@ mod tests {
         let baseline = ColorTransform::new(WorkingColorSpace::LinearSrgb);
         let mut adjusted = baseline.clone();
         adjusted.input_adjustment_matrix = [[0.8, 0.2, 0.0], [0.0, 0.9, 0.1], [0.1, 0.0, 0.9]];
-        let target = preview(&scan, &curves, &adjusted).unwrap();
+        let target = preview(&source, &curves, &adjusted).unwrap();
         let result = choose_matrix_fit(
-            &scan,
+            &source,
             &target,
             curves.clone(),
             baseline.clone(),
+            None,
             vec![(curves.clone(), adjusted.clone())],
         )
         .unwrap();
         assert_eq!(result, (curves.clone(), adjusted.clone()));
-        let target = preview(&scan, &curves, &baseline).unwrap();
+        let target = preview(&source, &curves, &baseline).unwrap();
         let result = choose_matrix_fit(
-            &scan,
+            &source,
             &target,
             curves.clone(),
             baseline.clone(),
+            None,
             vec![(curves.clone(), adjusted.clone())],
         )
         .unwrap();
@@ -831,24 +896,24 @@ mod tests {
 
     #[test]
     fn optimizer_pair_uses_configurable_resolution() {
-        let scan = Rgb32FImage::new(12, 8);
+        let source = Rgb32FImage::new(12, 8);
         let reference = RgbImage::new(12, 8);
         for (factor, dimensions) in [
             (DEFAULT_DOWNSAMPLE, (6, 4)),
             (1.5, (8, 5)),
             (f64::MAX, (1, 1)),
         ] {
-            let (source, target) = optimizer_pair(&scan, &reference, factor).unwrap();
+            let (source, target) = optimizer_pair(&source, &reference, factor).unwrap();
             assert_eq!(source.dimensions(), dimensions);
             assert_eq!(target.dimensions(), dimensions);
         }
 
         let smaller_reference = RgbImage::new(6, 4);
-        let (source, target) = optimizer_pair(&scan, &smaller_reference, 2.0).unwrap();
-        assert_eq!(source.dimensions(), (3, 2));
+        let (reduced, target) = optimizer_pair(&source, &smaller_reference, 2.0).unwrap();
+        assert_eq!(reduced.dimensions(), (3, 2));
         assert_eq!(target.dimensions(), (3, 2));
 
-        let (source, target) = optimizer_pair(&scan, &smaller_reference, 1.0).unwrap();
+        let (source, target) = optimizer_pair(&source, &smaller_reference, 1.0).unwrap();
         assert!(matches!(source, Cow::Borrowed(_)));
         assert!(matches!(target, Cow::Borrowed(_)));
         assert_eq!(source.dimensions(), (12, 8));
@@ -856,12 +921,44 @@ mod tests {
     }
 
     #[test]
+    fn fit_checks_numeric_option_boundaries() {
+        let source = Rgb32FImage::new(2, 2);
+        let target = RgbImage::new(2, 2);
+        for (points, trim, ceiling) in [(2, 0.0, Some(0)), (1024, 0.499, Some(2))] {
+            let options = FitOptions {
+                points,
+                trim,
+                max_control_points: ceiling,
+                downsample: 1.0,
+                ..FitOptions::default()
+            };
+            fit(&source, &target, &options).unwrap();
+        }
+        for (points, trim, ceiling) in [
+            (1, 0.0, None),
+            (1025, 0.0, None),
+            (2, -0.01, None),
+            (2, 0.5, None),
+            (2, f64::NAN, None),
+            (2, 0.0, Some(1)),
+        ] {
+            let options = FitOptions {
+                points,
+                trim,
+                max_control_points: ceiling,
+                ..FitOptions::default()
+            };
+            assert!(fit(&source, &target, &options).is_err());
+        }
+    }
+
+    #[test]
     fn fit_rejects_invalid_downsampling_factors() {
-        let scan = Rgb32FImage::new(2, 2);
+        let source = Rgb32FImage::new(2, 2);
         let reference = RgbImage::new(2, 2);
         for factor in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.5] {
             let result = fit_curves(
-                &scan,
+                &source,
                 &reference,
                 &FitOptions {
                     downsample: factor,
@@ -870,23 +967,48 @@ mod tests {
             );
             assert_eq!(
                 result.unwrap_err().to_string(),
-                "Downsample factor must be finite and at least 1"
+                "--downsample must be finite and at least 1"
             );
         }
     }
 
     #[test]
+    fn prepared_candidates_are_independent_of_previous_requests() {
+        let transform = ColorTransform::prophoto().prepare().unwrap();
+        for monochrome in [false, true] {
+            let source = Rgb32FImage::from_fn(16, 1, |x, _| {
+                let value = x as f32 / 15.0;
+                Pixel(if monochrome {
+                    [value; 3]
+                } else {
+                    [value, 1.0 - value, value * value]
+                })
+            });
+            let target = RgbImage::from_fn(16, 1, |x, _| Pixel([(x * x) as u8; 3]));
+            let dense = initial_curves(&source, &target, 16, 0.0, &transform).unwrap();
+            let prepare = || PreparedFit::new(&source, &target, &dense, 0.0, &transform).unwrap();
+            let mut prepared = prepare();
+            for limit in [2, 6, 3, 0, 6, 2] {
+                let candidate = prepared.finish(limit, &transform).unwrap();
+                let fresh = prepare().finish(limit, &transform).unwrap();
+                assert_eq!(candidate.curves, fresh.curves);
+                assert_eq!(candidate.score, fresh.score);
+            }
+        }
+    }
+
+    #[test]
     fn monochrome_fit_selects_the_fewest_points_within_tolerance() {
-        let scan = Rgb32FImage::from_fn(64, 1, |x, _| Pixel([(x as f32 + 1.0) / 65.0; 3]));
+        let source = Rgb32FImage::from_fn(64, 1, |x, _| Pixel([(x as f32 + 1.0) / 65.0; 3]));
         let transform = ColorTransform::prophoto().prepare().unwrap();
         let reference = RgbImage::from_fn(64, 1, |x, _| {
-            let input = transform.to_working_gray(f64::from(scan.get_pixel(x, 0)[0]));
+            let input = transform.to_working_gray(f64::from(source.get_pixel(x, 0)[0]));
             let output = (1.0 - input).powi(3);
             Pixel([(transform.from_working_gray(output) * 255.0).round() as u8; 3])
         });
 
         let dense = fit_curves(
-            &scan,
+            &source,
             &reference,
             &FitOptions {
                 max_control_points: Some(0),
@@ -896,7 +1018,7 @@ mod tests {
         )
         .unwrap();
         let loose = fit_curves(
-            &scan,
+            &source,
             &reference,
             &FitOptions {
                 tolerance: 255,
@@ -905,7 +1027,7 @@ mod tests {
         )
         .unwrap();
         let exact = fit_curves(
-            &scan,
+            &source,
             &reference,
             &FitOptions {
                 tolerance: 0,
@@ -921,20 +1043,26 @@ mod tests {
         // candidate than with every sampled anchor. Zero tolerance preserves
         // the best optimized baseline's preview, which need not be the dense fit.
         let options = FitOptions::default();
-        let initial =
-            initial_curves(&scan, &reference, options.points, options.trim, &transform).unwrap();
-        let (source, target) = optimizer_pair(&scan, &reference, options.downsample).unwrap();
+        let initial = initial_curves(
+            &source,
+            &reference,
+            options.points,
+            options.trim,
+            &transform,
+        )
+        .unwrap();
+        let (source, target) = optimizer_pair(&source, &reference, options.downsample).unwrap();
+        let mut prepared =
+            PreparedFit::new(&source, &target, &initial, options.trim, &transform).unwrap();
         let baseline = baseline_limits(largest_curve(&initial), true)
             .into_iter()
-            .map(|limit| {
-                finish_fit(&source, &target, &initial, options.trim, limit, &transform).unwrap()
-            })
+            .map(|limit| prepared.finish(limit, &transform).unwrap())
             .min_by(|a, b| a.score.total_cmp(&b.score))
             .unwrap();
         assert_eq!(
             maximum_channel_difference(
-                &preview(&scan, &exact, &ColorTransform::prophoto()).unwrap(),
-                &preview(&scan, &baseline.curves, &ColorTransform::prophoto()).unwrap()
+                &preview(&source, &exact, &ColorTransform::prophoto()).unwrap(),
+                &preview(&source, &baseline.curves, &ColorTransform::prophoto()).unwrap()
             ),
             0
         );
@@ -961,7 +1089,7 @@ mod tests {
 
     #[test]
     fn fitting_and_preview_use_selected_profile_and_adjustment() {
-        let scan = Rgb32FImage::from_fn(2, 1, |x, _| {
+        let source = Rgb32FImage::from_fn(2, 1, |x, _| {
             if x == 0 {
                 Pixel([0.18, 0.23, 0.3])
             } else {
@@ -973,7 +1101,7 @@ mod tests {
             [[0.9, 0.05, 0.05], [0.04, 0.92, 0.04], [0.03, 0.02, 0.95]];
         let transform = color_transform.prepare().unwrap();
         let reference = RgbImage::from_fn(2, 1, |x, _| {
-            let input = transform.to_working_rgb(scan.get_pixel(x, 0).0.map(f64::from));
+            let input = transform.to_working_rgb(source.get_pixel(x, 0).0.map(f64::from));
             let output = input.map(|value| 0.85 - 0.6 * value);
             Pixel(
                 transform
@@ -981,7 +1109,7 @@ mod tests {
                     .map(|value| (value * 255.0).round() as u8),
             )
         });
-        let curves = initial_curves(&scan, &reference, 2, 0.0, &transform).unwrap();
+        let curves = initial_curves(&source, &reference, 2, 0.0, &transform).unwrap();
         let CurveSet::Rgb {
             red, green, blue, ..
         } = &curves
@@ -990,7 +1118,7 @@ mod tests {
         };
         for (channel, curve) in [red, green, blue].into_iter().enumerate() {
             for x in 0..2 {
-                let expected = transform.to_working_rgb(scan.get_pixel(x, 0).0.map(f64::from));
+                let expected = transform.to_working_rgb(source.get_pixel(x, 0).0.map(f64::from));
                 assert!(
                     curve
                         .iter()
@@ -998,15 +1126,15 @@ mod tests {
                 );
             }
         }
-        let selected_preview = preview(&scan, &curves, &color_transform).unwrap();
+        let selected_preview = preview(&source, &curves, &color_transform).unwrap();
         assert_eq!(selected_preview, reference);
         assert_ne!(
             selected_preview,
-            preview(&scan, &curves, &ColorTransform::prophoto()).unwrap()
+            preview(&source, &curves, &ColorTransform::prophoto()).unwrap()
         );
 
         let (optimized, optimized_transform) = fit(
-            &scan,
+            &source,
             &reference,
             &FitOptions {
                 points: 2,
@@ -1021,22 +1149,22 @@ mod tests {
             optimized_transform.working_color_space,
             color_transform.working_color_space
         );
-        let optimized_preview = preview(&scan, &optimized, &optimized_transform).unwrap();
+        let optimized_preview = preview(&source, &optimized, &optimized_transform).unwrap();
         assert!(maximum_channel_difference(&optimized_preview, &reference) <= 1);
     }
 
     #[test]
-    fn neutral_scan_and_reference_fit_one_curve_in_either_direction() {
-        let scan = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
+    fn neutral_source_and_reference_fit_one_curve_in_either_direction() {
+        let source = Rgb32FImage::from_fn(8, 8, |x, y| Pixel([0.1 + (x + y) as f32 * 0.035; 3]));
         let transform = ColorTransform::prophoto().prepare().unwrap();
         for ascending in [false, true] {
             let reference = RgbImage::from_fn(8, 8, |x, y| {
-                let input = transform.to_working_gray(f64::from(scan.get_pixel(x, y)[0]));
+                let input = transform.to_working_gray(f64::from(source.get_pixel(x, y)[0]));
                 let output = if ascending { input } else { 1.0 - input };
                 Pixel([(transform.from_working_gray(output) * 255.0).round() as u8; 3])
             });
             let curves = fit_curves(
-                &scan,
+                &source,
                 &reference,
                 &FitOptions {
                     max_control_points: Some(6),
@@ -1053,7 +1181,7 @@ mod tests {
 
     #[test]
     fn rgb_fitting_infers_each_channel_direction_independently() {
-        let scan = Rgb32FImage::from_fn(8, 8, |x, y| {
+        let source = Rgb32FImage::from_fn(8, 8, |x, y| {
             Pixel([
                 0.1 + x as f32 * 0.035,
                 0.12 + y as f32 * 0.028,
@@ -1063,7 +1191,7 @@ mod tests {
         let transform = ColorTransform::prophoto().prepare().unwrap();
         for ascending in [[false; 3], [true; 3], [true, false, true]] {
             let reference = RgbImage::from_fn(8, 8, |x, y| {
-                let input = transform.to_working_rgb(scan.get_pixel(x, y).0.map(f64::from));
+                let input = transform.to_working_rgb(source.get_pixel(x, y).0.map(f64::from));
                 let output = std::array::from_fn(|channel| {
                     let value = input[channel];
                     let mapped = if ascending[channel] {
@@ -1081,7 +1209,7 @@ mod tests {
                 )
             });
             let curves = fit_curves(
-                &scan,
+                &source,
                 &reference,
                 &FitOptions {
                     max_control_points: Some(6),
@@ -1102,17 +1230,17 @@ mod tests {
     }
 
     #[test]
-    fn tinted_reference_or_scan_retains_rgb_fitting() {
-        let gray_scan = Rgb32FImage::from_pixel(8, 8, Pixel([0.3; 3]));
+    fn tinted_reference_or_source_retains_rgb_fitting() {
+        let gray_source = Rgb32FImage::from_pixel(8, 8, Pixel([0.3; 3]));
         let gray_reference = RgbImage::from_pixel(8, 8, Pixel([200; 3]));
-        let tinted_scan = Rgb32FImage::from_pixel(8, 8, Pixel([0.3, 0.4, 0.3]));
+        let tinted_source = Rgb32FImage::from_pixel(8, 8, Pixel([0.3, 0.4, 0.3]));
         let tinted_reference = RgbImage::from_pixel(8, 8, Pixel([200, 190, 180]));
-        for (scan, reference) in [
-            (&gray_scan, &tinted_reference),
-            (&tinted_scan, &gray_reference),
+        for (source, reference) in [
+            (&gray_source, &tinted_reference),
+            (&tinted_source, &gray_reference),
         ] {
             let curves = fit_curves(
-                scan,
+                source,
                 reference,
                 &FitOptions {
                     max_control_points: Some(6),

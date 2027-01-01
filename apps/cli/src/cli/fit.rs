@@ -4,13 +4,13 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use curvelab_core::{
     color::{ColorTransform, WorkingColorSpace},
+    dng::load_dng,
     embedded::{has_settings, read_settings, write_settings},
     fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit},
     geometry::apply_geometry,
     jpeg::load_reference,
     registration::estimate_geometry,
-    renderer::{prepare_scan, render_curves},
-    scan::load_dng,
+    renderer::{prepare_image, render_curves},
     settings::{CurveSet, Settings},
 };
 
@@ -70,22 +70,15 @@ pub(super) struct FitArgs {
 }
 
 pub(super) fn run(args: FitArgs) -> Result<()> {
-    ensure!(
-        (2..=1024).contains(&args.points),
-        "--points must be between 2 and 1024"
-    );
-    ensure!(
-        args.max_control_points != Some(1),
-        "--max-control-points must be 0 or at least 2"
-    );
-    ensure!(
-        (0.0..0.5).contains(&args.trim),
-        "--trim must be at least 0 and less than 0.5"
-    );
-    ensure!(
-        args.downsample.is_finite() && args.downsample >= 1.0,
-        "--downsample must be finite and at least 1"
-    );
+    let fit_options = FitOptions {
+        points: args.points,
+        trim: args.trim,
+        max_control_points: args.max_control_points,
+        tolerance: args.control_point_tolerance,
+        downsample: args.downsample,
+        color_transform: ColorTransform::new(args.working_color_space.into()),
+    };
+    fit_options.validate()?;
     let output_path = args
         .options
         .output
@@ -105,33 +98,23 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
     } else {
         None
     };
-    let scan = load_dng(&args.dng).context("Cannot load the linear DNG")?;
+    let source = load_dng(&args.dng).context("Cannot load the linear DNG")?;
     let reference = load_reference(&args.reference).context("Cannot load the reference JPEG")?;
-    let (rotation, crop) = estimate_geometry(&scan, &reference)?;
-    let scan = if let Some(settings) = existing.as_mut() {
+    let (rotation, crop) = estimate_geometry(&source, &reference)?;
+    let source = if let Some(settings) = existing.as_mut() {
         settings.geometry.rotation = rotation;
         settings.geometry.crop = crop;
-        prepare_scan(&scan, settings, Some(&args.dng))?
-    } else if rotation == 0.0 && crop == [0.0, 0.0, 1.0, 1.0] {
-        scan
+        prepare_image(source, settings, Some(&args.dng))?
     } else {
-        apply_geometry(&scan, rotation, crop)?
+        apply_geometry(source, rotation, crop)?
     };
-    let fit_options = FitOptions {
-        points: args.points,
-        trim: args.trim,
-        max_control_points: args.max_control_points,
-        tolerance: args.control_point_tolerance,
-        downsample: args.downsample,
-        color_transform: ColorTransform::new(args.working_color_space.into()),
-    };
-    let (curves, color_transform) = fit(&scan, &reference, &fit_options)?;
+    let (curves, color_transform) = fit(&source, &reference, &fit_options)?;
     let mut settings = Settings::new(rotation, crop, color_transform, curves);
     if let Some(existing) = existing {
         settings.retouches = existing.retouches;
         settings.gradients = existing.gradients;
     }
-    let image = render_curves(&scan, &settings)?;
+    let image = render_curves(&source, &settings)?;
     let staged = stage_jpeg(&destination, &image, args.options.quality)?;
     write_settings(&args.dng, &settings, args.options.force)?;
     publish_jpeg(staged, &destination, args.options.force)
@@ -179,15 +162,15 @@ mod tests {
 
     #[test]
     fn fit_has_no_settings_output_argument() {
-        assert!(Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).is_ok());
+        assert!(Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "curvelab",
                 "fit",
-                "scan.dng",
+                "input.dng",
                 "reference.jpg",
                 "--curves",
-                "scan.json"
+                "input.json"
             ])
             .is_err()
         );
@@ -195,7 +178,7 @@ mod tests {
 
     #[test]
     fn fitting_uses_automatic_alignment_and_one_optimization_method() {
-        assert!(Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).is_ok());
+        assert!(Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg"]).is_ok());
         for invalid in [
             vec!["--no-align"],
             vec!["--method", "histogram"],
@@ -208,7 +191,7 @@ mod tests {
             vec!["--rotation", "90"],
             vec!["--crop", "0", "0", "1", "1"],
         ] {
-            let mut command = vec!["curvelab", "fit", "scan.dng", "reference.jpg"];
+            let mut command = vec!["curvelab", "fit", "input.dng", "reference.jpg"];
             command.extend(invalid);
             assert!(Cli::try_parse_from(command).is_err());
         }
@@ -216,7 +199,7 @@ mod tests {
 
     #[test]
     fn working_color_space_defaults_to_prophoto_and_accepts_named_profiles() {
-        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let cli = Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg"]).unwrap();
         let Command::Fit(args) = cli.command else {
             panic!("Expected fit command");
         };
@@ -235,7 +218,7 @@ mod tests {
             let cli = Cli::try_parse_from([
                 "curvelab",
                 "fit",
-                "scan.dng",
+                "input.dng",
                 "reference.jpg",
                 "--working-color-space",
                 name,
@@ -251,7 +234,7 @@ mod tests {
             Cli::try_parse_from([
                 "curvelab",
                 "fit",
-                "scan.dng",
+                "input.dng",
                 "reference.jpg",
                 "--working-color-space",
                 "unknown",
@@ -266,7 +249,7 @@ mod tests {
             Cli::try_parse_from([
                 "curvelab",
                 "fit",
-                "scan.dng",
+                "input.dng",
                 "reference.jpg",
                 "--preserve-edits"
             ])
@@ -275,7 +258,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "curvelab",
             "fit",
-            "scan.dng",
+            "input.dng",
             "reference.jpg",
             "--force",
             "--preserve-edits",
@@ -285,7 +268,7 @@ mod tests {
             panic!("Expected fit command")
         };
         assert!(args.preserve_edits);
-        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg", "--force"])
+        let cli = Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg", "--force"])
             .unwrap();
         let Command::Fit(args) = cli.command else {
             panic!("Expected fit command")
@@ -295,7 +278,7 @@ mod tests {
 
     #[test]
     fn fit_uses_adaptive_points_without_a_fixed_ceiling_by_default() {
-        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let cli = Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg"]).unwrap();
         let Command::Fit(args) = cli.command else {
             panic!("Expected fit command");
         };
@@ -308,7 +291,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "curvelab",
             "fit",
-            "scan.dng",
+            "input.dng",
             "reference.jpg",
             "--max-control-points",
             "12",
@@ -325,7 +308,7 @@ mod tests {
 
     #[test]
     fn optimizer_downsampling_defaults_to_half_resolution() {
-        let cli = Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg"]).unwrap();
+        let cli = Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg"]).unwrap();
         let Command::Fit(args) = cli.command else {
             panic!("Expected fit command");
         };
@@ -336,7 +319,7 @@ mod tests {
             let cli = Cli::try_parse_from([
                 "curvelab",
                 "fit",
-                "scan.dng",
+                "input.dng",
                 "reference.jpg",
                 "--downsample",
                 value,
@@ -350,11 +333,44 @@ mod tests {
     }
 
     #[test]
+    fn numeric_options_are_checked_before_loading_images() {
+        for (flag, value, valid) in [
+            ("points", "1", false),
+            ("points", "2", true),
+            ("points", "1024", true),
+            ("points", "1025", false),
+            ("trim", "-0.01", false),
+            ("trim", "0", true),
+            ("trim", "0.499", true),
+            ("trim", "0.5", false),
+            ("trim", "NaN", false),
+            ("max-control-points", "0", true),
+            ("max-control-points", "1", false),
+            ("max-control-points", "2", true),
+            ("downsample", "1", true),
+        ] {
+            let option = format!("--{flag}={value}");
+            let cli =
+                Cli::try_parse_from(["curvelab", "fit", "missing.dng", "missing.jpg", &option])
+                    .unwrap();
+            let Command::Fit(args) = cli.command else {
+                panic!("Expected fit command")
+            };
+            let error = run(args).unwrap_err().to_string();
+            assert_eq!(
+                error.starts_with(&format!("--{flag} ")),
+                !valid,
+                "{option}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_downsampling_is_rejected_before_loading_images() {
         for value in ["0", "0.5", "-1", "NaN", "inf"] {
             let option = format!("--downsample={value}");
             let cli =
-                Cli::try_parse_from(["curvelab", "fit", "scan.dng", "reference.jpg", &option])
+                Cli::try_parse_from(["curvelab", "fit", "input.dng", "reference.jpg", &option])
                     .unwrap();
             let Command::Fit(args) = cli.command else {
                 panic!("Expected fit command");

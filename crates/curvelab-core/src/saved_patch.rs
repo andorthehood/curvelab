@@ -1,13 +1,11 @@
 //! Decode saved retouch images from DNG BigTable data and composite
-//! them in the original scanner's linear RGB space.
+//! them in the original image’s linear RGB space.
 
-use std::{io::Cursor, path::Path};
+use std::io::Cursor;
 
 use anyhow::{Context, Result, bail, ensure};
 use image::Rgb32FImage;
 use rawler::{
-    RawImageData,
-    decoders::plain_image_from_ifd,
     formats::tiff::{IFD, Value},
     rawsource::RawSource,
 };
@@ -16,35 +14,29 @@ use crate::{
     color::srgb_decode,
     retouch::RasterMask,
     settings::{PatchMask, PatchTransferFunction, SavedPatch},
-    tiff_xmp::{read_bigtable_blocks, validate_image_table_tiff},
+    tiff_image::{
+        BITS, COMPRESSION, HEIGHT, LINEARIZATION, PHOTOMETRIC, PLANAR, ROWS_PER_STRIP,
+        SAMPLE_FORMAT, SAMPLES, STRIP_BYTE_COUNTS, STRIP_OFFSETS, TILE_BYTE_COUNTS, TILE_HEIGHT,
+        TILE_OFFSETS, TILE_WIDTH, WIDTH, decode_unsigned, normalize_storage, storage_values,
+    },
+    tiff_xmp::{BigTableReader, validate_image_table_tiff},
 };
 
-const WIDTH: u16 = 256;
-const HEIGHT: u16 = 257;
-const BITS: u16 = 258;
-const COMPRESSION: u16 = 259;
-const PHOTOMETRIC: u16 = 262;
-const STRIP_OFFSETS: u16 = 273;
-const SAMPLES: u16 = 277;
-const ROWS_PER_STRIP: u16 = 278;
-const STRIP_BYTE_COUNTS: u16 = 279;
-const PLANAR: u16 = 284;
-const TILE_WIDTH: u16 = 322;
-const TILE_HEIGHT: u16 = 323;
-const TILE_OFFSETS: u16 = 324;
-const TILE_BYTE_COUNTS: u16 = 325;
-const SAMPLE_FORMAT: u16 = 339;
 const JPEG_XL: u32 = 52546;
 
-fn integers(ifd: &IFD, tag: u16) -> Result<Option<Vec<u32>>> {
-    let Some(entry) = ifd.get_entry(tag) else {
-        return Ok(None);
-    };
-    match &entry.value {
-        Value::Short(values) => Ok(Some(values.iter().copied().map(u32::from).collect())),
-        Value::Long(values) => Ok(Some(values.clone())),
-        _ => bail!("Invalid saved patch image TIFF tag {tag}"),
+fn validate_tag_type(ifd: &IFD, tag: u16) -> Result<()> {
+    if let Some(entry) = ifd.get_entry(tag) {
+        ensure!(
+            matches!(entry.value, Value::Short(_) | Value::Long(_)),
+            "Invalid saved patch image TIFF tag {tag}"
+        );
     }
+    Ok(())
+}
+
+fn integers(ifd: &IFD, tag: u16) -> Result<Option<Vec<u32>>> {
+    validate_tag_type(ifd, tag)?;
+    crate::tiff_image::integers(ifd, tag)
 }
 
 fn integer(ifd: &IFD, tag: u16, default: Option<u32>) -> Result<u32> {
@@ -103,22 +95,25 @@ fn validate_layout(
                 .is_some_and(|bytes| bytes <= isize::MAX as u64),
         "Saved patch image tile dimensions are too large"
     );
-    let offsets = integers(ifd, offset_tag)?.context("Missing saved patch image data offsets")?;
-    let sizes = integers(ifd, size_tag)?.context("Missing saved patch image data byte counts")?;
+    for tag in [offset_tag, size_tag] {
+        validate_tag_type(ifd, tag)?;
+        normalize_storage(ifd, tag)?;
+    }
+    let offsets =
+        storage_values(ifd, offset_tag).context("Missing saved patch image data offsets")?;
+    let sizes =
+        storage_values(ifd, size_tag).context("Missing saved patch image data byte counts")?;
     ensure!(
         offsets.len() as u64 == count && sizes.len() == offsets.len(),
         "Mismatched saved patch image strip or tile count"
     );
     ensure!(
-        offsets.iter().zip(&sizes).all(|(&offset, &size)| {
+        offsets.iter().zip(sizes).all(|(&offset, &size)| {
             offset >= 8 && size > 0 && u64::from(offset) + u64::from(size) <= file_size as u64
         }),
         "Saved patch image strip or tile data is outside its TIFF block"
     );
 
-    // TIFF permits both SHORT and LONG. Rawler's storage reader expects LONG.
-    ifd.entries.get_mut(&offset_tag).unwrap().value = Value::Long(offsets);
-    ifd.entries.get_mut(&size_tag).unwrap().value = Value::Long(sizes);
     Ok(())
 }
 
@@ -166,7 +161,7 @@ fn decode_image(
         "Unsupported saved patch image TIFF compression {compression}"
     );
     ensure!(
-        !ifd.has_entry(50712u16)
+        !ifd.has_entry(LINEARIZATION)
             && integer(&ifd, 50975, Some(1))? == 1
             && integer(&ifd, 52547, Some(1))? == 1,
         "Unsupported saved patch image linearization or sample interleaving"
@@ -180,14 +175,11 @@ fn decode_image(
     let source = RawSource::new_from_slice(tiff);
     // Rawler's JPEG XL reader asserts bit depths and decoded line lengths.
     // Treat malformed codec data as a decoding error instead of crashing.
-    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        plain_image_from_ifd(&ifd, &source)
+    let samples = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_unsigned(&ifd, &source)
     }))
     .map_err(|_| anyhow::anyhow!("Invalid saved patch image codec data"))?
     .context("Cannot decode saved patch image samples")?;
-    let RawImageData::Integer(samples) = decoded else {
-        bail!("Expected integer saved patch image samples");
-    };
     ensure!(
         samples.len() == expected_samples,
         "Unexpected decoded saved patch image sample count"
@@ -195,54 +187,53 @@ fn decode_image(
     Ok(samples)
 }
 
-fn load_patch(path: &Path, patch: &SavedPatch) -> Result<(Vec<u16>, Option<Vec<u16>>)> {
-    patch.validate()?;
+fn load_patch(
+    reader: &mut BigTableReader,
+    patch: &SavedPatch,
+) -> Result<(Vec<u16>, Option<Vec<u16>>)> {
     let [left, top, right, bottom] = patch.target;
     let dimensions = [right - left, bottom - top];
-    let mut references = vec![patch.patch_digest.as_str()];
-    if let PatchMask::Embedded { digest } = &patch.mask {
-        references.push(digest.as_str());
-    }
-    let data = read_bigtable_blocks(path, &references)?;
-    let rgb = decode_image(&data[0], dimensions, 3, 16).context("Invalid saved RGB patch")?;
-    let mask = data
-        .get(1)
-        .map(|bytes| -> Result<_> {
+    let rgb = decode_image(&reader.read_block(&patch.patch_digest)?, dimensions, 3, 16)
+        .context("Invalid saved RGB patch")?;
+    let mask = match &patch.mask {
+        PatchMask::Geometry { .. } => None,
+        PatchMask::Embedded { digest } => {
+            let bytes = reader.read_block(digest)?;
             let alpha =
-                decode_image(bytes, dimensions, 1, 8).context("Invalid saved patch alpha mask")?;
+                decode_image(&bytes, dimensions, 1, 8).context("Invalid saved patch alpha mask")?;
             ensure!(
                 alpha.iter().all(|&value| value <= 255),
                 "Invalid saved patch alpha mask samples"
             );
-            Ok(alpha)
-        })
-        .transpose()?;
+            Some(alpha)
+        }
+    };
     Ok((rgb, mask))
 }
 
 /// Check the referenced images before committing imported settings.
-pub(crate) fn validate_saved_patch(path: &Path, patch: &SavedPatch) -> Result<()> {
-    load_patch(path, patch)?;
+pub(crate) fn validate_saved_patch(reader: &mut BigTableReader, patch: &SavedPatch) -> Result<()> {
+    patch.validate()?;
+    load_patch(reader, patch)?;
     Ok(())
 }
 
-/// Blend saved replacement pixels into the current uncropped scanner
+/// Blend saved replacement pixels into the current uncropped imagener
 /// image. Later retouch operations can sample the completed result.
 pub(crate) fn apply_saved_patch(
-    scan: &mut Rgb32FImage,
-    path: &Path,
+    image: &mut Rgb32FImage,
+    reader: &mut BigTableReader,
     patch: &SavedPatch,
 ) -> Result<()> {
-    patch.validate()?;
     let [_, _, right, bottom] = patch.target;
     ensure!(
-        right <= scan.width() && bottom <= scan.height(),
+        right <= image.width() && bottom <= image.height(),
         "Saved patch target extends beyond the input image"
     );
-    let (rgb, mask) = load_patch(path, patch)?;
+    let (rgb, mask) = load_patch(reader, patch)?;
     match &patch.mask {
         PatchMask::Embedded { .. } => blend_patch(
-            scan,
+            image,
             patch,
             &rgb,
             mask.context("Missing saved patch alpha mask")?
@@ -253,15 +244,15 @@ pub(crate) fn apply_saved_patch(
             // A non-generative Remove patch already includes its feathered
             // transition. The hard mask limits replacement to the brush or
             // ellipse support without applying the feather a second time.
-            let mask = RasterMask::new(geometry, scan.width(), scan.height());
-            blend_patch(scan, patch, &rgb, mask.weights(patch.target, 0.0, 1.0));
+            let mask = RasterMask::new(geometry, image.width(), image.height());
+            blend_patch(image, patch, &rgb, mask.weights(patch.target, 0.0, 1.0));
         }
     }
     Ok(())
 }
 
 fn blend_patch(
-    scan: &mut Rgb32FImage,
+    image: &mut Rgb32FImage,
     patch: &SavedPatch,
     rgb: &[u16],
     mask: impl IntoIterator<Item = f64>,
@@ -275,7 +266,7 @@ fn blend_patch(
         }
         let x = left + (index % width) as u32;
         let y = top + (index / width) as u32;
-        let pixel = scan.get_pixel_mut(x, y);
+        let pixel = image.get_pixel_mut(x, y);
         for channel in 0..3 {
             let value = f64::from(encoded[channel]) / 65535.0;
             let linear = match patch.transfer_function {
@@ -354,18 +345,21 @@ fn fixture_with_image_data(
             },
         },
     };
-    let scan_data = [0u8; 4 * 3 * 2];
-    let scan_offset = writer.write_data(&scan_data).unwrap();
+    let image_data = [0u8; 4 * 3 * 2];
+    let image_offset = writer.write_data(&image_data).unwrap();
     let mut ifd = writer.new_directory();
     ifd.add_value(WIDTH, Value::Long(vec![4]));
     ifd.add_value(HEIGHT, Value::Long(vec![1]));
     ifd.add_value(BITS, Value::Short(vec![16; 3]));
     ifd.add_value(COMPRESSION, Value::Short(vec![1]));
     ifd.add_value(PHOTOMETRIC, Value::Short(vec![2]));
-    ifd.add_value(STRIP_OFFSETS, Value::Long(vec![scan_offset]));
+    ifd.add_value(STRIP_OFFSETS, Value::Long(vec![image_offset]));
     ifd.add_value(SAMPLES, Value::Short(vec![3]));
     ifd.add_value(ROWS_PER_STRIP, Value::Long(vec![1]));
-    ifd.add_value(STRIP_BYTE_COUNTS, Value::Long(vec![scan_data.len() as u32]));
+    ifd.add_value(
+        STRIP_BYTE_COUNTS,
+        Value::Long(vec![image_data.len() as u32]),
+    );
     ifd.add_value(PLANAR, Value::Short(vec![1]));
     ifd.add_value(52540u16, Value::Byte(digests));
     ifd.add_value(52541u16, Value::Long(offsets));
@@ -400,14 +394,42 @@ mod tests {
     use image::Rgb;
 
     #[test]
+    fn multiple_saved_patches_share_the_index_and_apply_in_order() {
+        use crate::{
+            retouch::apply_retouches, settings::RetouchOperation, tiff_xmp::merge_bigtable_blocks,
+        };
+
+        let (file, first) = fixture();
+        let (other, mut second) = fixture_with_samples([0; 3], None);
+        let payload = BigTableReader::open(other.path())
+            .unwrap()
+            .read_block(&second.patch_digest)
+            .unwrap();
+        second.patch_digest = "56".repeat(16);
+        merge_bigtable_blocks(file.path(), &[(second.patch_digest.clone(), payload)]).unwrap();
+        let mut image = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        let operations = [
+            RetouchOperation::Patch(first),
+            RetouchOperation::Patch(second),
+        ];
+        apply_retouches(&mut image, &operations, Some(file.path())).unwrap();
+        assert_eq!(*image.get_pixel(2, 0), Rgb([0.0; 3]));
+    }
+
+    #[test]
     fn original_bigtable_images_are_used_to_blend_only_the_patch_target() {
         let (file, patch) = fixture();
-        let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
-        validate_saved_patch(file.path(), &patch).unwrap();
-        apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
-        assert_eq!(*scan.get_pixel(2, 0), Rgb([1.0; 3]));
+        let mut image = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        validate_saved_patch(&mut BigTableReader::open(file.path()).unwrap(), &patch).unwrap();
+        apply_saved_patch(
+            &mut image,
+            &mut BigTableReader::open(file.path()).unwrap(),
+            &patch,
+        )
+        .unwrap();
+        assert_eq!(*image.get_pixel(2, 0), Rgb([1.0; 3]));
         for x in [0, 1, 3] {
-            assert_eq!(*scan.get_pixel(x, 0), Rgb([0.25; 3]));
+            assert_eq!(*image.get_pixel(x, 0), Rgb([0.25; 3]));
         }
     }
 
@@ -416,15 +438,20 @@ mod tests {
         let (file, mut patch) = fixture_with_samples([32768, 16384, 65535], Some(128));
         patch.opacity = 0.5;
         patch.linear_rgb_ranges = [[0.2, 0.7], [0.1, 0.5], [0.0, 0.8]];
-        let mut scan = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
-        apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
+        let mut image = Rgb32FImage::from_pixel(4, 1, Rgb([0.25; 3]));
+        apply_saved_patch(
+            &mut image,
+            &mut BigTableReader::open(file.path()).unwrap(),
+            &patch,
+        )
+        .unwrap();
         let alpha = 128.0 / 255.0 * 0.5;
         let expected = [
             0.2 + 0.5 * srgb_decode(32768.0 / 65535.0),
             0.1 + 0.4 * srgb_decode(16384.0 / 65535.0),
             0.8,
         ];
-        for (actual, expected) in scan.get_pixel(2, 0).0.into_iter().zip(expected) {
+        for (actual, expected) in image.get_pixel(2, 0).0.into_iter().zip(expected) {
             assert!((f64::from(actual) - (0.25 * (1.0 - alpha) + expected * alpha)).abs() < 1e-6);
         }
     }
@@ -441,7 +468,8 @@ mod tests {
             255, 10, 0, 16, 16, 20, 55, 2, 8, 0, 1, 0, 36, 0, 75, 24, 139, 21, 194, 73, 228, 0, 0,
         ];
         let (file, patch) = fixture_with_image_data(&rgb, Some(&mask), JPEG_XL as u16);
-        let (decoded_rgb, decoded_mask) = load_patch(file.path(), &patch).unwrap();
+        let (decoded_rgb, decoded_mask) =
+            load_patch(&mut BigTableReader::open(file.path()).unwrap(), &patch).unwrap();
         assert_eq!(decoded_rgb, [32768, 16384, 65535]);
         assert_eq!(decoded_mask.unwrap(), [128]);
     }
@@ -464,12 +492,22 @@ mod tests {
             },
         ] {
             patch.mask = PatchMask::Geometry { geometry };
-            assert!(load_patch(file.path(), &patch).unwrap().1.is_none());
-            let mut scan = original.clone();
-            apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
-            assert_eq!(*scan.get_pixel(2, 0), Rgb([0.625; 3]));
+            assert!(
+                load_patch(&mut BigTableReader::open(file.path()).unwrap(), &patch)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+            let mut image = original.clone();
+            apply_saved_patch(
+                &mut image,
+                &mut BigTableReader::open(file.path()).unwrap(),
+                &patch,
+            )
+            .unwrap();
+            assert_eq!(*image.get_pixel(2, 0), Rgb([0.625; 3]));
             for x in [0, 1, 3] {
-                assert_eq!(scan.get_pixel(x, 0), original.get_pixel(x, 0));
+                assert_eq!(image.get_pixel(x, 0), original.get_pixel(x, 0));
             }
         }
 
@@ -479,9 +517,14 @@ mod tests {
                 radius: [0.1; 2],
             },
         };
-        let mut scan = original.clone();
-        apply_saved_patch(&mut scan, file.path(), &patch).unwrap();
-        assert_eq!(scan, original);
+        let mut image = original.clone();
+        apply_saved_patch(
+            &mut image,
+            &mut BigTableReader::open(file.path()).unwrap(),
+            &patch,
+        )
+        .unwrap();
+        assert_eq!(image, original);
     }
 
     #[test]
@@ -508,9 +551,16 @@ mod tests {
                 ..patch.clone()
             },
         ] {
-            let mut scan = original.clone();
-            assert!(apply_saved_patch(&mut scan, file.path(), &invalid).is_err());
-            assert_eq!(scan, original);
+            let mut image = original.clone();
+            assert!(
+                apply_saved_patch(
+                    &mut image,
+                    &mut BigTableReader::open(file.path()).unwrap(),
+                    &invalid
+                )
+                .is_err()
+            );
+            assert_eq!(image, original);
         }
     }
 }

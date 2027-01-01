@@ -1,5 +1,6 @@
-//! Named working-space transforms from normalized linear scanner RGB.
+//! Named working-space transforms from normalized linear source RGB.
 
+use crate::bezier::PreparedBezier;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -134,7 +135,7 @@ impl ColorTransform {
         Self::new(WorkingColorSpace::ProPhotoRgb)
     }
 
-    /// Convert linear scanner RGB to standard linear working RGB, then adjust the input.
+    /// Convert linear source RGB to standard linear working RGB, then adjust the input.
     pub fn effective_input_matrix(&self) -> Matrix {
         let standard = self.working_color_space.base_matrix();
         self.input_adjustment_matrix.map(|row| {
@@ -320,8 +321,41 @@ pub struct PreparedTransform {
     working_color_space: WorkingColorSpace,
 }
 
+/// Evaluate all three curves through the standard output conversion.
+pub(crate) struct PreparedRgb {
+    transform: PreparedTransform,
+    curves: [PreparedBezier; 3],
+}
+
+impl PreparedRgb {
+    pub(crate) fn new(
+        transform: PreparedTransform,
+        [red, green, blue]: [&[[f64; 2]]; 3],
+    ) -> Result<Self> {
+        Ok(Self {
+            transform,
+            curves: [
+                PreparedBezier::new(red)?,
+                PreparedBezier::new(green)?,
+                PreparedBezier::new(blue)?,
+            ],
+        })
+    }
+
+    pub(crate) fn linear_srgb(&self, source: [f64; 3]) -> [f64; 3] {
+        let working = self.transform.to_working_rgb(source);
+        let mapped = std::array::from_fn(|channel| self.curves[channel].evaluate(working[channel]));
+        self.transform.from_working_linear_rgb(mapped)
+    }
+
+    pub(crate) fn srgb8(&self, source: [f64; 3]) -> [u8; 3] {
+        self.linear_srgb(source)
+            .map(|value| (srgb_encode(value) * 255.0).round_ties_even() as u8)
+    }
+}
+
 impl PreparedTransform {
-    /// Convert normalized linear scanner RGB to encoded working coordinates.
+    /// Convert normalized linear source RGB to encoded working coordinates.
     pub fn to_working_rgb(&self, linear_rgb: [f64; 3]) -> [f64; 3] {
         multiply(&self.input_matrix, linear_rgb).map(|component| self.to_working_gray(component))
     }

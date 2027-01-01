@@ -58,43 +58,43 @@ target/release/curvelab fit "$demo_dir/monochrome-negative.dng" apps/cli/tests/f
 ## CLI
 
 ```sh
-curvelab fit scan.dng reference.jpg
-curvelab migrate-lightroom-retouching scan.dng
-curvelab render scan.dng -o photo.jpg
-curvelab inspect scan.dng
-curvelab copy-settings scan.dng next-scan.dng
+curvelab fit input.dng reference.jpg
+curvelab migrate-lightroom-retouching input.dng
+curvelab render input.dng -o photo.jpg
+curvelab inspect input.dng
+curvelab copy-settings input.dng next-input.dng
 ```
 
-The fit command updates `scan.dng` with the fitted settings and creates `scan.matched.jpg`. The render command reads the embedded settings directly from the DNG. Change the JPEG path with `--output`. Replacing existing embedded settings or output JPEGs requires `--force`.
+The fit command updates `input.dng` with the fitted settings and creates `input.matched.jpg`. The render command reads the embedded settings directly from the DNG. Change the JPEG path with `--output`. Replacing existing embedded settings or output JPEGs requires `--force`.
 
-`inspect` prints the embedded JSON on standard output. To apply manually edited settings, use `curvelab set scan.dng --force` and provide valid version 1 JSON on standard input. This updates the DNG metadata; render again to create an updated JPEG.
+`inspect` prints the embedded JSON on standard output. To apply manually edited settings, use `curvelab set input.dng --force` and provide valid version 1 JSON on standard input. This updates the DNG metadata; render again to create an updated JPEG.
 
 ### Copy settings between DNGs
 
-Use `copy-settings` to reuse an existing color grade on another scan. It copies selected embedded settings from the source DNG to the destination DNG. The source must contain current CurveLab settings. The default selection is the complete `color` object, including the named working color space, input adjustment matrix and curves. Rendering the destination is a separate command.
+Use `copy-settings` to reuse an existing color grade on another DNG. It copies selected embedded settings from the source DNG to the destination DNG. The source must contain current CurveLab settings. The default selection is the complete `color` object, including the named working color space, input adjustment matrix and curves. Rendering the destination is a separate command.
 
 ```sh
-curvelab copy-settings graded.dng next-scan.dng
-curvelab render next-scan.dng -o next-photo.jpg
+curvelab copy-settings graded.dng next-input.dng
+curvelab render next-input.dng -o next-photo.jpg
 ```
 
 Add `--keys` to select other top-level settings or narrower dot-separated object paths. The flag accepts comma-separated keys and can be repeated. Anchor arrays, matrices and lists of local edits are copied in their entirety. A nested path must exist in both settings objects. Copy `color.curves` as a whole to transfer the interpolation method and anchors together, including when changing between RGB and monochrome.
 
 ```sh
-curvelab copy-settings graded.dng next-scan.dng --keys color,geometry --force
-curvelab copy-settings graded.dng next-scan.dng --keys color.curves --keys color.transform.input_adjustment_matrix --force
-curvelab copy-settings graded.dng next-scan.dng --keys retouches,gradients --force
+curvelab copy-settings graded.dng next-input.dng --keys color,geometry --force
+curvelab copy-settings graded.dng next-input.dng --keys color.curves --keys color.transform.input_adjustment_matrix --force
+curvelab copy-settings graded.dng next-input.dng --keys retouches,gradients --force
 ```
 
 If the destination has embedded settings, unselected values are preserved and replacing different selected values requires `--force`. An identical copy leaves the destination intact. A DNG without embedded settings starts with identity RGB curves, standard ProPhoto RGB, an identity input adjustment matrix, zero rotation, the full image crop and empty retouch and gradient lists, with selected values copied over those defaults.
 
-Copied monochrome curves require a neutral destination image when rendering. Use RGB curves for color scans.
+Copied monochrome curves require a neutral destination image when rendering. Use RGB curves for color DNGs.
 
 Selecting `retouches` also transfers any referenced saved-patch image and alpha-mask blocks from the source DNG's BigTable. Saved patches retain their uncropped pixel coordinates, and each patch target rectangle must fit within the destination's uncropped decoded image. Out-of-bounds targets, missing patch blocks or conflicting destination digests cause the copy to fail. The command validates copied settings and referenced patches before atomically updating the destination metadata. Both DNGs retain their original image samples.
 
 ### Lightroom retouching migration
 
-After fitting a scan, run `curvelab migrate-lightroom-retouching scan.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies spots.
+After fitting a DNG, run `curvelab migrate-lightroom-retouching input.dng` to import Lightroom clones, heals and Remove tool patches (including Firefly removals) from the DNG's embedded Adobe Camera Raw XMP. It updates the ordered retouch list in the current CurveLab settings and preserves the original Adobe metadata and image data. Repeating an identical migration or migrating a photo without supported retouching leaves the settings unchanged. Use `--force` to replace a different existing retouch list when Lightroom supplies operations.
 
 The current version 1 settings require `retouches` and `gradients` arrays. Fitting creates empty edit lists by default. Use `fit --force --preserve-edits` to refit with the current embedded edits.
 
@@ -106,15 +106,15 @@ Cloning copies translated donor pixels with bilinear interpolation. Healing tran
 
 ### Lightroom gradient migration
 
-Run `curvelab migrate-lightroom-gradients scan.dng` after fitting to import exposure-only linear and radial gradients from Lightroom's mask corrections. The command updates the gradient list, preserving other CurveLab settings, Adobe metadata and image data. Identical imports are a no-op, and replacing a different existing gradient list requires `--force`.
+Run `curvelab migrate-lightroom-gradients input.dng` after fitting to import exposure-only linear and radial gradients from Lightroom's mask corrections. The command updates the gradient list, preserving other CurveLab settings, Adobe metadata and image data. Identical imports are a no-op, and replacing a different existing gradient list requires `--force`.
 
 For photos whose reference JPEG includes local edits, refit the global curves using the imported edits. This keeps local exposure changes from influencing the fitted global tone curves.
 
 ```sh
-curvelab fit scan.dng reference.jpg
-curvelab migrate-lightroom-retouching scan.dng
-curvelab migrate-lightroom-gradients scan.dng
-curvelab fit scan.dng reference.jpg --force --preserve-edits
+curvelab fit input.dng reference.jpg
+curvelab migrate-lightroom-retouching input.dng
+curvelab migrate-lightroom-gradients input.dng
+curvelab fit input.dng reference.jpg --force --preserve-edits
 ```
 
 The refit uses the current CurveLab retouches and gradients on the uncropped linear image, then the automatically detected rotation and crop. Subsequent renders apply the same edit pipeline. The Lightroom gradient importer reads the mask geometry and converts `LocalExposure2012`, correction amount and mask strength to exposure stops. It supports individual linear or elliptical radial masks with exposure adjustments. Other local correction parameters and compound supported masks are reported as unsupported.
@@ -127,13 +127,13 @@ Fitting initializes monotonic curves from corresponding pixels after alignment, 
 
 Select the curve working space with `--working-color-space prophoto-rgb` (the default), `adobe-rgb`, `display-p3`, `rec2020`, or `linear-srgb`. The reference colors and rendered JPEG use sRGB in every case.
 
-Input matrix fitting minimizes perceptual OKLab error. Neutral monochrome scans and references use a single gray curve with the identity matrix and skip joint RGB matrix optimization.
+Input matrix fitting minimizes perceptual OKLab error. Neutral monochrome DNGs and references use a single gray curve with the identity matrix and skip joint RGB matrix optimization.
 
 Matrix fitting compares the candidate render with the curve-only render, measuring both mean absolute RGB error and mean OKLab error against the reference on an area-resampled preview up to 800 pixels wide. A candidate is accepted when at least one error decreases and neither increases. Otherwise, the curve-only fit is retained. To customize the relative input adjustment matrix, edit the `color.transform.input_adjustment_matrix` field in the settings JSON and apply it with `curvelab set`.
 
 The initial paired fit uses a reduced-resolution version of the images. Optimization uses up to 12,000 corresponding pixel pairs, selected reproducibly from the aligned images. `--downsample` sets the optimizer sampling factor, with a default of 2 that halves each dimension of the smaller aligned image. The factor can be fractional and must be at least 1. Use `--downsample 1` to sample at native resolution. In that case, when the images have different resolutions, optimization samples the smaller pixel grid and selects the nearest corresponding native pixels from the other image.
 
-Rendering uses the cropped scan at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
+Rendering uses the cropped image at full resolution. `--points` sets the number of initial fitted samples per channel (65 by default). CurveLab selects the fewest Bézier anchors that meet the control-point tolerance. More than six anchors can be retained when a richer fit improves the reference match.
 
 The default tolerance is 12 out of 255 RGB levels. It limits the largest absolute difference in any RGB channel at any pixel of an 800-pixel-wide sRGB preview, compared with the fitting baseline. The optimizer evaluates richer candidate curves and uses the best fit according to its reference loss. Reductions below six anchors also have to satisfy the tolerance relative to the six-point fit used during calibration.
 
@@ -141,11 +141,11 @@ Set a different tolerance with `--control-point-tolerance` (0 requires identical
 
 The tolerance was calibrated with eight digitized film negatives, including monochrome, flash, sunlight, and retouched examples. Each photograph was fitted with two through six anchors per curve, exported at JPEG quality 95, and visually compared against its six-point render at 800 pixels wide. The smallest maximum channel difference among visually rejected fits was 14 RGB levels in the exported previews. Remeasuring every rejected fit with the runtime's uncompressed, area-resampled sRGB previews moved that boundary to 13. The default of 12 is the largest integer below the most sensitive observed boundary. With a six-point baseline, it matches five of the visually preferred counts and conservatively keeps one extra point in the other three. This calibration is independent of the requested export quality.
 
-A neutral monochrome scan and neutral reference use one fitted gray curve. Its output remains monochrome. Color scans and tinted references use three independent RGB curves.
+A neutral monochrome DNG and neutral reference use one fitted gray curve. Its output remains monochrome. Color DNGs and tinted references use three independent RGB curves.
 
 ### Crop and rotation
 
-The fitter aligns the images automatically, checking both contrast polarities and detecting the scan's rotation and crop. If the images share the same full-frame geometry, fitting uses the entire scan. Geometry is relative to the stored image orientation.
+The fitter aligns the images automatically, checking both contrast polarities and detecting the DNG’s rotation and crop. If the images share the same full-frame geometry, fitting uses the entire image. Geometry is relative to the stored image orientation.
 
 `--trim` excludes a fraction from each edge of both aligned images during fitting. The saved geometry determines the actual output crop.
 
@@ -304,7 +304,7 @@ The linear gradient uses a smoothstep transition between its zero and full point
 ## Limitations
 
 - Designed for 9–16-bit unsigned RGB and monochrome linear DNGs in classic TIFF containers, including single-channel LinearRaw images. Uncompressed Plustek scans are verified. Other encodings depend on the raw decoder's DNG compression support. TIFF encoding tags describe the stored pixels. The renderer uses CurveLab's embedded settings and ignores other development metadata, camera profiles and EXIF orientation. Camera mosaic DNGs require demosaicing before use.
-- Registration assumes the reference contains the same scan with rotation, crop and optional resizing. Fitting fails if the images cannot be aligned reliably, for example when perspective changes substantially or there is insufficient matching image structure.
+- Registration assumes the reference contains the same image with rotation, crop and optional resizing. Fitting fails if the images cannot be aligned reliably, for example when perspective changes substantially or there is insufficient matching image structure.
 - Global RGB curves and input matrices approximate color transformations. Classical healing uses an approximation, and unsupported retouch operations and other adjustments in references can leave residual differences.
 
 ## Tests
