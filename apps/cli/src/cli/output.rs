@@ -6,10 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use curvelab_core::{
-    diagnostics::Diagnostics, dng::load_dng, jpeg::save_jpeg, renderer::render_curves,
-    settings::Settings,
-};
+use curvelab_core::{diagnostics::Diagnostics, dng::load_dng, jpeg::save_jpeg};
 use image::{Rgb32FImage, RgbImage};
 use tempfile::NamedTempFile;
 
@@ -145,28 +142,13 @@ pub(super) fn decode_input(path: &Path, report: Option<&mut Diagnostics>) -> Res
     Ok(source)
 }
 
-pub(super) fn stage_render(
-    source: &Rgb32FImage,
-    settings: &Settings,
+pub(super) fn stage_jpeg(
     destination: &Path,
+    image: &RgbImage,
     quality: u8,
-    mut report: Option<&mut Diagnostics>,
-) -> Result<(NamedTempFile, (u32, u32))> {
+    report: Option<&mut Diagnostics>,
+) -> Result<NamedTempFile> {
     let start = Instant::now();
-    let image = render_curves(source, settings)?;
-    if let Some(report) = report.as_deref_mut() {
-        report.timing("curves_and_color_conversion", start);
-        report.finish(settings, &image)?;
-    }
-    let start = Instant::now();
-    let staged = stage_jpeg(destination, &image, quality)?;
-    if let Some(report) = report {
-        report.timing("encoding", start);
-    }
-    Ok((staged, image.dimensions()))
-}
-
-fn stage_jpeg(destination: &Path, image: &RgbImage, quality: u8) -> Result<NamedTempFile> {
     let directory = destination.parent().context("Invalid JPEG output path")?;
     let temp = NamedTempFile::new_in(directory)
         .with_context(|| format!("Cannot create a JPEG in {}", directory.display()))?;
@@ -174,6 +156,9 @@ fn stage_jpeg(destination: &Path, image: &RgbImage, quality: u8) -> Result<Named
     temp.as_file()
         .sync_all()
         .context("Could not finish writing JPEG")?;
+    if let Some(report) = report {
+        report.timing("encoding", start);
+    }
     Ok(temp)
 }
 
@@ -211,11 +196,11 @@ mod tests {
         let output = directory.path().join("rendered.jpg");
         fs::write(&output, b"existing").unwrap();
         let image = RgbImage::new(2, 2);
-        let staged = stage_jpeg(&output, &image, 95).unwrap();
+        let staged = stage_jpeg(&output, &image, 95, None).unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"existing");
         assert!(publish_jpeg(staged, &output, false).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"existing");
-        let staged = stage_jpeg(&output, &image, 95).unwrap();
+        let staged = stage_jpeg(&output, &image, 95, None).unwrap();
         publish_jpeg(staged, &output, true).unwrap();
         assert_eq!(&fs::read(&output).unwrap()[..2], &[0xff, 0xd8]);
     }

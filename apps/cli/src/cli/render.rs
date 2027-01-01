@@ -2,10 +2,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
-use curvelab_core::{embedded::read_settings, renderer::prepare_image_with_report};
+use curvelab_core::{embedded::read_settings, renderer::render};
 
 use super::output::{
-    OutputArgs, check_output, decode_input, publish_jpeg, stage_render, with_diagnostics,
+    OutputArgs, check_output, decode_input, publish_jpeg, stage_jpeg, with_diagnostics,
 };
 
 #[derive(Args)]
@@ -28,19 +28,9 @@ pub(super) fn run(args: RenderArgs) -> Result<()> {
         |mut report| {
             let settings = read_settings(&args.dng)?;
             let source = decode_input(&args.dng, report.as_deref_mut())?;
-            let source = prepare_image_with_report(
-                source,
-                &settings,
-                Some(&args.dng),
-                report.as_deref_mut(),
-            )?;
-            let (staged, (width, height)) = stage_render(
-                &source,
-                &settings,
-                &destination,
-                args.options.quality,
-                report,
-            )?;
+            let image = render(source, &settings, Some(&args.dng), report.as_deref_mut())?;
+            let (width, height) = image.dimensions();
+            let staged = stage_jpeg(&destination, &image, args.options.quality, report)?;
             publish_jpeg(staged, &destination, args.options.force)?;
             println!("JPEG: {} ({width} × {height})", output_path.display());
             Ok(())

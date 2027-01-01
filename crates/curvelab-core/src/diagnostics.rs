@@ -134,13 +134,13 @@ impl Diagnostics {
 
     pub fn save(&self, directory: &Path) -> Result<()> {
         for (name, image) in &self.previews {
-            let file = File::create_new(directory.join(name))?;
+            let path = directory.join(name);
             if *name == "difference.png" {
-                let mut writer = BufWriter::new(file);
+                let mut writer = BufWriter::new(File::create_new(path)?);
                 image.write_to(&mut writer, image::ImageFormat::Png)?;
                 writer.flush()?;
             } else {
-                write_jpeg(file, image, 95)?;
+                write_jpeg(image, 95, || File::create_new(path))?;
             }
         }
         self.write_report(directory)

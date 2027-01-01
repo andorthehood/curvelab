@@ -5,16 +5,16 @@ use clap::{Args, ValueEnum};
 use curvelab_core::{
     color::{ColorTransform, WorkingColorSpace},
     embedded::{has_settings, read_settings, write_settings},
-    fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit_with_report},
+    fitting::{DEFAULT_CONTROL_POINT_TOLERANCE, DEFAULT_DOWNSAMPLE, FitOptions, fit},
     geometry::apply_geometry,
     jpeg::load_reference,
-    registration::estimate_geometry_with_report,
-    renderer::prepare_image_with_report,
+    registration::estimate_geometry,
+    renderer::{prepare_image, render_curves},
     settings::{CurveSet, Settings},
 };
 
 use super::output::{
-    OutputArgs, check_output, decode_input, publish_jpeg, stage_render, with_diagnostics,
+    OutputArgs, check_output, decode_input, publish_jpeg, stage_jpeg, with_diagnostics,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -114,15 +114,14 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
                 report.timing("reference_decoding", start);
             }
             let start = Instant::now();
-            let (rotation, crop) =
-                estimate_geometry_with_report(&source, &reference, report.as_deref_mut())?;
+            let (rotation, crop) = estimate_geometry(&source, &reference, report.as_deref_mut())?;
             if let Some(report) = report.as_deref_mut() {
                 report.timing("alignment", start);
             }
             let source = if let Some(settings) = existing.as_mut() {
                 settings.geometry.rotation = rotation;
                 settings.geometry.crop = crop;
-                prepare_image_with_report(source, settings, Some(&args.dng), report.as_deref_mut())?
+                prepare_image(source, settings, Some(&args.dng), report.as_deref_mut())?
             } else {
                 let start = Instant::now();
                 let aligned = apply_geometry(source, rotation, crop)?;
@@ -133,7 +132,7 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
             };
             let start = Instant::now();
             let (curves, color_transform) =
-                fit_with_report(&source, &reference, &fit_options, report.as_deref_mut())?;
+                fit(&source, &reference, &fit_options, report.as_deref_mut())?;
             if let Some(report) = report.as_deref_mut() {
                 report.timing("fitting", start);
             }
@@ -142,10 +141,11 @@ pub(super) fn run(args: FitArgs) -> Result<()> {
                 settings.retouches = existing.retouches;
                 settings.gradients = existing.gradients;
             }
-            let (staged, (width, height)) = stage_render(
-                &source,
-                &settings,
+            let image = render_curves(&source, &settings, report.as_deref_mut())?;
+            let (width, height) = image.dimensions();
+            let staged = stage_jpeg(
                 &destination,
+                &image,
                 args.options.quality,
                 report.as_deref_mut(),
             )?;

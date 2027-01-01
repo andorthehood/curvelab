@@ -92,15 +92,6 @@ pub fn fit(
     source: &Rgb32FImage,
     reference: &RgbImage,
     options: &FitOptions,
-) -> Result<(CurveSet, ColorTransform)> {
-    fit_with_report(source, reference, options, None)
-}
-
-/// Fit the same curves while optionally recording candidate decisions and previews.
-pub fn fit_with_report(
-    source: &Rgb32FImage,
-    reference: &RgbImage,
-    options: &FitOptions,
     mut report: Option<&mut Diagnostics>,
 ) -> Result<(CurveSet, ColorTransform)> {
     options.validate()?;
@@ -593,7 +584,7 @@ fn preview(
         color_transform.clone(),
         curves.clone(),
     );
-    let image = render_curves(source, &settings)?;
+    let image = render_curves(source, &settings, None)?;
     if image.width() <= PREVIEW_WIDTH {
         return Ok(image);
     }
@@ -933,7 +924,7 @@ mod tests {
         reference: &RgbImage,
         options: &FitOptions,
     ) -> Result<CurveSet> {
-        fit(source, reference, options).map(|(curves, _)| curves)
+        fit(source, reference, options, None).map(|(curves, _)| curves)
     }
 
     #[test]
@@ -1141,7 +1132,7 @@ mod tests {
                 downsample: 1.0,
                 ..FitOptions::default()
             };
-            fit(&source, &target, &options).unwrap();
+            fit(&source, &target, &options, None).unwrap();
         }
         for (points, trim, ceiling) in [
             (1, 0.0, None),
@@ -1157,7 +1148,7 @@ mod tests {
                 max_control_points: ceiling,
                 ..FitOptions::default()
             };
-            assert!(fit(&source, &target, &options).is_err());
+            assert!(fit(&source, &target, &options, None).is_err());
         }
     }
 
@@ -1352,6 +1343,7 @@ mod tests {
                 color_transform: color_transform.clone(),
                 ..FitOptions::default()
             },
+            None,
         )
         .unwrap();
         assert_eq!(

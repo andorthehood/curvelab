@@ -687,7 +687,7 @@ mod tests {
             curves.clone(),
         );
         assert_eq!(
-            crate::renderer::render_curves(&source, &settings).unwrap(),
+            crate::renderer::render_curves(&source, &settings, None).unwrap(),
             reference
         );
         let error = |transform: &ColorTransform, curves: Curves| {

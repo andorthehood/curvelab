@@ -17,7 +17,12 @@ use crate::{
 };
 
 /// Apply the color transform and Bézier curves to an already cropped image.
-pub fn render_curves(image: &Rgb32FImage, settings: &Settings) -> Result<RgbImage> {
+pub fn render_curves(
+    image: &Rgb32FImage,
+    settings: &Settings,
+    report: Option<&mut Diagnostics>,
+) -> Result<RgbImage> {
+    let start = Instant::now();
     settings.validate_format()?;
     let color = &settings.color;
     let transform = color.transform.prepare()?;
@@ -64,21 +69,18 @@ pub fn render_curves(image: &Rgb32FImage, settings: &Settings) -> Result<RgbImag
                 });
         }
     }
-    RgbImage::from_raw(image.width(), image.height(), output)
-        .context("Invalid rendered image dimensions")
+    let rendered = RgbImage::from_raw(image.width(), image.height(), output)
+        .context("Invalid rendered image dimensions")?;
+    if let Some(report) = report {
+        report.timing("curves_and_color_conversion", start);
+        report.finish(settings, &rendered)?;
+    }
+    Ok(rendered)
 }
 
 /// Apply retouches, then exposure gradients and geometry, returning linear RGB.
 /// An image with saved patch operations requires its source DNG to read the embedded patches.
 pub fn prepare_image(
-    image: Rgb32FImage,
-    settings: &Settings,
-    source_dng: Option<&Path>,
-) -> Result<Rgb32FImage> {
-    prepare_image_with_report(image, settings, source_dng, None)
-}
-
-pub fn prepare_image_with_report(
     mut image: Rgb32FImage,
     settings: &Settings,
     source_dng: Option<&Path>,
@@ -119,9 +121,10 @@ pub fn render(
     image: Rgb32FImage,
     settings: &Settings,
     source_dng: Option<&Path>,
+    mut report: Option<&mut Diagnostics>,
 ) -> Result<RgbImage> {
-    let cropped = prepare_image(image, settings, source_dng)?;
-    render_curves(&cropped, settings)
+    let cropped = prepare_image(image, settings, source_dng, report.as_deref_mut())?;
+    render_curves(&cropped, settings, report)
 }
 
 #[cfg(test)]
@@ -144,7 +147,7 @@ mod tests {
             ColorTransform::prophoto(),
             CurveSet::rgb(points.clone(), points.clone(), points),
         );
-        let rendered = render(image.clone(), &settings, None).unwrap();
+        let rendered = render(image.clone(), &settings, None, None).unwrap();
         assert_eq!(rendered.dimensions(), (2, 6));
         for (x, y, actual) in rendered.enumerate_pixels() {
             let source = image.get_pixel(5 - y, x + 1);
@@ -170,12 +173,12 @@ mod tests {
             ColorTransform::prophoto(),
             CurveSet::monochrome(vec![[0.0, 1.0], [1.0, 0.0]]),
         );
-        let output = render(image, &settings, None).unwrap();
+        let output = render(image, &settings, None, None).unwrap();
         assert!(is_monochrome(output.as_raw()));
         assert_eq!(output.get_pixel(0, 0).0, [255; 3]);
         assert_eq!(output.get_pixel(255, 0).0, [0; 3]);
         let color = Rgb32FImage::from_pixel(1, 1, Rgb([0.1, 0.2, 0.3]));
-        assert!(render(color, &settings, None).is_err());
+        assert!(render(color, &settings, None, None).is_err());
     }
 
     #[test]
@@ -205,12 +208,12 @@ mod tests {
             exposure_stops: 1.0,
         });
         let image = Rgb32FImage::from_fn(4, 1, |x, _| Rgb([0.125 * (x + 1) as f32; 3]));
-        let expected = render(image.clone(), &settings, None).unwrap();
+        let expected = render(image.clone(), &settings, None, None).unwrap();
         let pixels = image.as_raw().as_ptr();
-        let prepared = prepare_image(image, &settings, None).unwrap();
+        let prepared = prepare_image(image, &settings, None, None).unwrap();
         assert_eq!(pixels, prepared.as_raw().as_ptr());
         assert_eq!(prepared.get_pixel(3, 0).0, [0.25; 3]);
-        assert_eq!(render_curves(&prepared, &settings).unwrap(), expected);
+        assert_eq!(render_curves(&prepared, &settings, None).unwrap(), expected);
     }
 
     #[test]
@@ -222,9 +225,9 @@ mod tests {
             ColorTransform::prophoto(),
             CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
-        let full = render(image.clone(), &settings, None).unwrap();
+        let full = render(image.clone(), &settings, None, None).unwrap();
         settings.geometry.crop = [0.0, 0.0, 1.0, 0.5];
-        let before = render(image.clone(), &settings, None).unwrap();
+        let before = render(image.clone(), &settings, None, None).unwrap();
         settings
             .retouches
             .push(RetouchOperation::Clone(RetouchSpot {
@@ -236,7 +239,7 @@ mod tests {
                 feather: 0.0,
                 opacity: 1.0,
             }));
-        let after = render(image, &settings, None).unwrap();
+        let after = render(image, &settings, None, None).unwrap();
         // Rotation maps the raw donor (1, 1) to (1, 4), outside the crop.
         // Destination (4, 1) maps to (1, 1), inside it.
         assert_eq!(after.get_pixel(1, 1), full.get_pixel(1, 4));
@@ -274,7 +277,7 @@ mod tests {
         });
         // The donor is at full gradient strength but lies outside the crop.
         // Its clone is applied before the gradient, in the zero-weight region.
-        let adjusted = prepare_image(image.clone(), &settings, None).unwrap();
+        let adjusted = prepare_image(image.clone(), &settings, None, None).unwrap();
         assert_eq!(adjusted.dimensions(), (4, 3));
         assert_eq!(*adjusted.get_pixel(1, 1), Rgb([0.25; 3]));
 
@@ -284,9 +287,9 @@ mod tests {
             zero: [2.5 / 6.0, 0.0],
             full: [4.5 / 6.0, 0.0],
         };
-        let with_gradient = render(image.clone(), &settings, None).unwrap();
+        let with_gradient = render(image.clone(), &settings, None, None).unwrap();
         settings.gradients.clear();
-        let without_gradient = render(image, &settings, None).unwrap();
+        let without_gradient = render(image, &settings, None, None).unwrap();
         assert!(with_gradient.get_pixel(1, 1)[0] < without_gradient.get_pixel(1, 1)[0]);
         assert!(is_monochrome(with_gradient.as_raw()));
     }
@@ -309,7 +312,7 @@ mod tests {
             ColorTransform::prophoto(),
             CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
-        let before = render(image.clone(), &settings, None).unwrap();
+        let before = render(image.clone(), &settings, None, None).unwrap();
         settings.retouches.push(RetouchOperation::Heal(RetouchSpot {
             source: [4.5 / 16.0, 3.5 / 8.0],
             mask: RetouchMask::Ellipse {
@@ -319,7 +322,7 @@ mod tests {
             feather: 0.0,
             opacity: 1.0,
         }));
-        let heal_without_clone = render(image.clone(), &settings, None).unwrap();
+        let heal_without_clone = render(image.clone(), &settings, None, None).unwrap();
         assert_eq!(heal_without_clone, before);
         settings.retouches.insert(
             0,
@@ -333,7 +336,7 @@ mod tests {
                 opacity: 1.0,
             }),
         );
-        let after = render(image, &settings, None).unwrap();
+        let after = render(image, &settings, None, None).unwrap();
         // Both donors and the clone destination are outside the final crop;
         // the healed destination carries texture from the earlier clone.
         assert!(after.get_pixel(4, 3)[0] > before.get_pixel(4, 3)[0]);
@@ -350,7 +353,7 @@ mod tests {
             ColorTransform::prophoto(),
             CurveSet::monochrome(vec![[0.0, 0.0], [1.0, 1.0]]),
         );
-        let before = render(image.clone(), &settings, None).unwrap();
+        let before = render(image.clone(), &settings, None, None).unwrap();
         let clone = |source_x: f64, destination_x: f64| {
             RetouchOperation::Clone(RetouchSpot {
                 source: [(source_x + 0.5) / 4.0, 0.5],
@@ -373,14 +376,15 @@ mod tests {
             ];
             // The patch overwrites the first clone and is the donor of the
             // second. Its own destination lies outside the final crop.
-            let error = render(image.clone(), &settings, None).unwrap_err();
+            let error = render(image.clone(), &settings, None, None).unwrap_err();
             assert!(error.to_string().contains("source DNG"));
-            let after = render(image.clone(), &settings, Some(source_dng.path())).unwrap();
+            let after = render(image.clone(), &settings, Some(source_dng.path()), None).unwrap();
             assert_eq!(after.get_pixel(1, 0).0, [255; 3]);
             assert_eq!(after.get_pixel(0, 0), before.get_pixel(0, 0));
 
             settings.retouches.swap(0, 1);
-            let reordered = render(image.clone(), &settings, Some(source_dng.path())).unwrap();
+            let reordered =
+                render(image.clone(), &settings, Some(source_dng.path()), None).unwrap();
             assert_eq!(reordered.get_pixel(1, 0).0, [0; 3]);
         }
     }

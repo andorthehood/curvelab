@@ -448,11 +448,7 @@ fn crop_from_similarity(
 }
 
 /// Estimate rotation and normalized crop using only the two images' pixels.
-pub fn estimate_geometry(source: &Rgb32FImage, reference: &RgbImage) -> Result<(f64, [f64; 4])> {
-    estimate_geometry_with_report(source, reference, None)
-}
-
-pub fn estimate_geometry_with_report(
+pub fn estimate_geometry(
     source: &Rgb32FImage,
     reference: &RgbImage,
     mut report: Option<&mut Diagnostics>,
@@ -569,17 +565,17 @@ mod tests {
                 let value = f32::from(positive.get_pixel(x, y)[0]) / 255.0;
                 image::Rgb([if inverted { 1.0 - value } else { value }; 3])
             });
-            let (rotation, crop) = estimate_geometry(&source, &rotated).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &rotated, None).unwrap();
             assert_eq!(rotation, -90.0);
             assert_eq!(crop, [0.0, 0.0, 1.0, 1.0]);
 
-            let (rotation, crop) = estimate_geometry(&source, &reference).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &reference, None).unwrap();
             assert!((rotation + 90.0).abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip(expected_crop) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
             }
 
-            let (rotation, crop) = estimate_geometry(&source, &same_aspect_crop).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &same_aspect_crop, None).unwrap();
             assert!(rotation.abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip([0.1, 0.1, 0.9, 0.9]) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
@@ -591,6 +587,6 @@ mod tests {
     fn rejects_images_without_distinctive_features() {
         let source = Rgb32FImage::from_pixel(100, 100, image::Rgb([0.5; 3]));
         let reference = RgbImage::from_pixel(100, 100, image::Rgb([128; 3]));
-        assert!(estimate_geometry(&source, &reference).is_err());
+        assert!(estimate_geometry(&source, &reference, None).is_err());
     }
 }
