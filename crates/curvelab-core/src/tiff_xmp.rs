@@ -385,11 +385,6 @@ impl BigTableReader {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn read_bigtable_blocks(path: &Path, references: &[&str]) -> Result<Vec<Vec<u8>>> {
-    BigTableReader::open(path)?.read_blocks(references)
-}
-
 fn aligned_end(offset: u64) -> u64 {
     offset + offset % 2
 }
@@ -751,7 +746,10 @@ mod tests {
             let a = block(DIGEST_A, b"first patch payload");
             assert!(merge_bigtable_blocks(&path, std::slice::from_ref(&a)).unwrap());
             assert_eq!(
-                read_bigtable_blocks(&path, &[DIGEST_A]).unwrap(),
+                BigTableReader::open(&path)
+                    .unwrap()
+                    .read_blocks(&[DIGEST_A])
+                    .unwrap(),
                 vec![a.1.clone()]
             );
             let single = std::fs::read(&path).unwrap();
@@ -797,7 +795,10 @@ mod tests {
             assert_eq!(records[0].offset, first_record.offset);
             assert_eq!(records[0].size, first_record.size);
             assert_eq!(
-                read_bigtable_blocks(&path, &[DIGEST_C, DIGEST_A, DIGEST_B]).unwrap(),
+                BigTableReader::open(&path)
+                    .unwrap()
+                    .read_blocks(&[DIGEST_C, DIGEST_A, DIGEST_B])
+                    .unwrap(),
                 vec![c.1.clone(), a.1.clone(), b.1.clone()]
             );
             assert!(!merge_bigtable_blocks(&path, &[a, b, c]).unwrap());
