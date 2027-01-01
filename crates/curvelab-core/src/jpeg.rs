@@ -50,6 +50,14 @@ pub fn load_reference(path: &Path) -> Result<RgbImage> {
 }
 
 pub fn save_jpeg(path: &Path, image: &RgbImage, quality: u8) -> Result<()> {
+    write_jpeg(image, quality, || File::create(path))
+}
+
+pub(crate) fn write_jpeg(
+    image: &RgbImage,
+    quality: u8,
+    open: impl FnOnce() -> std::io::Result<File>,
+) -> Result<()> {
     anyhow::ensure!(
         (1..=100).contains(&quality),
         "JPEG quality must be between 1 and 100"
@@ -57,11 +65,35 @@ pub fn save_jpeg(path: &Path, image: &RgbImage, quality: u8) -> Result<()> {
     let width = u16::try_from(image.width()).context("Image is too wide for JPEG")?;
     let height = u16::try_from(image.height()).context("Image is too tall for JPEG")?;
     let profile = Profile::new_srgb().icc()?;
-    let mut writer = BufWriter::new(File::create(path)?);
+    let mut writer = BufWriter::new(open()?);
     let mut encoder = Encoder::new(&mut writer, quality);
     encoder.set_sampling_factor(SamplingFactor::F_1_1);
     encoder.add_icc_profile(&profile)?;
     encoder.encode(image.as_raw(), width, height, ColorType::Rgb)?;
     writer.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_jpeg_parameters_preserve_existing_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.jpg");
+        let original = b"existing output";
+        std::fs::write(&path, original).unwrap();
+        let too_large = u32::from(u16::MAX) + 1;
+        for (width, height, quality) in [
+            (1, 1, 0),
+            (1, 1, 101),
+            (too_large, 1, 95),
+            (1, too_large, 95),
+        ] {
+            let image = RgbImage::new(width, height);
+            assert!(save_jpeg(&path, &image, quality).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
 }

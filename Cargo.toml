@@ -10,5 +10,5 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"

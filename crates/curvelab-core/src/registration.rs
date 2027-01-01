@@ -11,7 +11,10 @@ use opencv::{
     prelude::*,
 };
 
-use crate::geometry::{resize_reference, resize_source, rotation_canvas};
+use crate::{
+    diagnostics::Diagnostics,
+    geometry::{resize_reference, resize_source, rotation_canvas},
+};
 
 const MAX_THUMBNAIL_EDGE: u32 = 1600;
 const MIN_INLIERS: usize = 12;
@@ -445,7 +448,11 @@ fn crop_from_similarity(
 }
 
 /// Estimate rotation and normalized crop using only the two images' pixels.
-pub fn estimate_geometry(source: &Rgb32FImage, reference: &RgbImage) -> Result<(f64, [f64; 4])> {
+pub fn estimate_geometry(
+    source: &Rgb32FImage,
+    reference: &RgbImage,
+    mut report: Option<&mut Diagnostics>,
+) -> Result<(f64, [f64; 4])> {
     let (mut source_thumb, source_scale) = negative_thumbnail(source)?;
     let (width, height, target_scale) =
         thumbnail_dimensions(reference.width(), reference.height())?;
@@ -457,7 +464,7 @@ pub fn estimate_geometry(source: &Rgb32FImage, reference: &RgbImage) -> Result<(
     detector.set_n_features(6000)?;
     detector.set_contrast_threshold(0.01)?;
     let target = detect_features(&mut detector, &reference_thumb, target_scale)?;
-    let mut register = |thumbnail: &RgbImage| -> Result<(Similarity, [f64; 4])> {
+    let mut register = |thumbnail: &RgbImage| -> Result<(Similarity, [f64; 4], usize)> {
         let features = detect_features(&mut detector, thumbnail, source_scale)?;
         let matches = matched_points(&features, &target)?;
         let fit = similarity(
@@ -467,7 +474,7 @@ pub fn estimate_geometry(source: &Rgb32FImage, reference: &RgbImage) -> Result<(
             [source.width(), source.height()],
         )?;
         let crop = crop_from_similarity(source.width(), source.height(), reference_size, &fit)?;
-        Ok((fit, crop))
+        Ok((fit, crop, matches.len()))
     };
 
     // Evaluate both contrast polarities. Only geometries that pass all the
@@ -475,22 +482,43 @@ pub fn estimate_geometry(source: &Rgb32FImage, reference: &RgbImage) -> Result<(
     let negative = register(&source_thumb);
     image::imageops::invert(&mut source_thumb);
     let positive = register(&source_thumb);
-    let (fit, crop) = match (negative, positive) {
+    let describe = |result: &Result<(Similarity, [f64; 4], usize)>| match result {
+        Ok((fit, crop, matches)) => serde_json::json!({
+            "correspondences": matches,
+            "inliers": fit.inliers,
+            "median_residual_reference_pixels": fit.residual,
+            "rotation": fit.full_frame_rotation.unwrap_or(fit.rotation),
+            "crop": crop,
+        }),
+        Err(error) => serde_json::json!({"rejected": format!("{error:#}")}),
+    };
+    if let Some(report) = report.as_deref_mut() {
+        report.alignment = Some(serde_json::json!({
+            "inverted": describe(&negative),
+            "direct": describe(&positive),
+        }));
+    }
+    let (polarity, chosen) = match (negative, positive) {
         (Ok(negative), Ok(positive)) => {
             if positive.0.inliers > negative.0.inliers
                 || (positive.0.inliers == negative.0.inliers
                     && positive.0.residual < negative.0.residual)
             {
-                positive
+                ("direct", positive)
             } else {
-                negative
+                ("inverted", negative)
             }
         }
-        (Ok(fit), Err(_)) | (Err(_), Ok(fit)) => fit,
+        (Ok(fit), Err(_)) => ("inverted", fit),
+        (Err(_), Ok(fit)) => ("direct", fit),
         (Err(negative), Err(positive)) => anyhow::bail!(
             "Could not register images in either contrast polarity (inverted: {negative:#}; direct: {positive:#})"
         ),
     };
+    let (fit, crop, _) = chosen;
+    if let Some(attempts) = report.and_then(|report| report.alignment.as_mut()) {
+        attempts["selected_polarity"] = serde_json::json!(polarity);
+    }
     Ok((fit.full_frame_rotation.unwrap_or(fit.rotation), crop))
 }
 
@@ -537,17 +565,17 @@ mod tests {
                 let value = f32::from(positive.get_pixel(x, y)[0]) / 255.0;
                 image::Rgb([if inverted { 1.0 - value } else { value }; 3])
             });
-            let (rotation, crop) = estimate_geometry(&source, &rotated).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &rotated, None).unwrap();
             assert_eq!(rotation, -90.0);
             assert_eq!(crop, [0.0, 0.0, 1.0, 1.0]);
 
-            let (rotation, crop) = estimate_geometry(&source, &reference).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &reference, None).unwrap();
             assert!((rotation + 90.0).abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip(expected_crop) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
             }
 
-            let (rotation, crop) = estimate_geometry(&source, &same_aspect_crop).unwrap();
+            let (rotation, crop) = estimate_geometry(&source, &same_aspect_crop, None).unwrap();
             assert!(rotation.abs() < 0.1, "{rotation}");
             for (actual, expected) in crop.iter().zip([0.1, 0.1, 0.9, 0.9]) {
                 assert!((actual - expected).abs() < 0.003, "{actual} != {expected}");
@@ -559,6 +587,6 @@ mod tests {
     fn rejects_images_without_distinctive_features() {
         let source = Rgb32FImage::from_pixel(100, 100, image::Rgb([0.5; 3]));
         let reference = RgbImage::from_pixel(100, 100, image::Rgb([128; 3]));
-        assert!(estimate_geometry(&source, &reference).is_err());
+        assert!(estimate_geometry(&source, &reference, None).is_err());
     }
 }

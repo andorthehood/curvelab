@@ -500,9 +500,9 @@ fn damped_step(normal: &Mat, gradient: &Mat, damping: f64) -> Result<Option<Vec<
     Ok(Some(step.iter().map(|value| value / largest).collect()))
 }
 
-fn refine(mut state: State, objective: &Objective<'_>, layout: &Layout) -> State {
+fn refine(mut state: State, objective: &Objective<'_>, layout: &Layout) -> (State, Option<f64>) {
     let Some(mut delta) = objective.samples.deltas(&state) else {
-        return state;
+        return (state, None);
     };
     let mut best = objective.error(&delta, &state);
     let mut damping = 1e-3;
@@ -551,7 +551,15 @@ fn refine(mut state: State, objective: &Objective<'_>, layout: &Layout) -> State
             break;
         }
     }
-    state
+    (state, Some(best))
+}
+
+pub(super) struct Candidate {
+    pub curves: CurveSet,
+    pub transform: ColorTransform,
+    pub balance: f64,
+    pub score: Option<f64>,
+    pub sample_pairs: usize,
 }
 
 /// Propose a moderately and a strongly color-balanced joint fit. The caller
@@ -562,7 +570,7 @@ pub(super) fn candidates(
     trim: f64,
     transform: &ColorTransform,
     curves: &CurveSet,
-) -> Result<Vec<(CurveSet, ColorTransform)>> {
+) -> Result<Vec<Candidate>> {
     let CurveSet::Rgb {
         red, green, blue, ..
     } = curves
@@ -585,8 +593,16 @@ pub(super) fn candidates(
     let samples = Samples::new(source, reference, trim)?;
     let mut candidates = Vec::with_capacity(2);
     for balance in [0.30, 0.75] {
-        state = refine(state, &Objective::new(&samples, balance), &layout);
-        candidates.push(state.settings_pair());
+        let (next, score) = refine(state, &Objective::new(&samples, balance), &layout);
+        state = next;
+        let (curves, transform) = state.settings_pair();
+        candidates.push(Candidate {
+            curves,
+            transform,
+            balance,
+            score,
+            sample_pairs: samples.source.len(),
+        });
     }
     Ok(candidates)
 }
@@ -671,7 +687,7 @@ mod tests {
             curves.clone(),
         );
         assert_eq!(
-            crate::renderer::render_curves(&source, &settings).unwrap(),
+            crate::renderer::render_curves(&source, &settings, None).unwrap(),
             reference
         );
         let error = |transform: &ColorTransform, curves: Curves| {
@@ -699,7 +715,12 @@ mod tests {
         let fitted = candidates(&source, &reference, 0.0, &base, &curves).unwrap();
         assert_eq!(fitted.len(), 2);
         let mut best = before;
-        for (fit, transform) in fitted {
+        for Candidate {
+            curves: fit,
+            transform,
+            ..
+        } in fitted
+        {
             transform.prepare().unwrap();
             assert_ne!(
                 transform.input_adjustment_matrix,

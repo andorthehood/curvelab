@@ -712,3 +712,210 @@ fn monochrome_positive_fits_ascending_curve_and_renders() {
     assert_eq!(rendered, decoded_jpeg(&directory.join("fitted.jpg")));
     assert_reference_match(&rendered, &decoded_jpeg(&reference_path), 6.0);
 }
+
+fn debug_report(directory: &Path) -> serde_json::Value {
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.join("report.json")).unwrap()).unwrap();
+    assert!(report["input_dimensions"].is_array());
+    assert!(report["output_dimensions"].is_array());
+    assert!(report["geometry"].is_object());
+    assert!(report["endpoints"].is_object() || report["endpoints"].is_array());
+    assert!(report["retouches"].is_number());
+    assert!(report["gradients"].is_number());
+    let timings = report["timings_ms"].as_object().unwrap();
+    assert!(timings.len() > 1);
+    assert!(timings.values().all(|value| value.as_f64().unwrap() >= 0.0));
+    report
+}
+
+#[test]
+fn diagnostics_preserve_rgb_and_monochrome_settings_and_pixels() {
+    for (dng, reference, monochrome) in [
+        ("color-negative.dng", "color-reference.jpg", false),
+        ("monochrome-negative.dng", "monochrome-reference.jpg", true),
+    ] {
+        let temp = with_fixtures(&[dng, reference]);
+        let directory = temp.path();
+        fs::copy(directory.join(dng), directory.join("debug.dng")).unwrap();
+        run(directory, &["fit", dng, reference, "--output", "fit.jpg"]);
+        run(
+            directory,
+            &[
+                "fit",
+                "debug.dng",
+                reference,
+                "--output",
+                "debug-fit.jpg",
+                "--debug-dir",
+                "fit-report",
+            ],
+        );
+        let fitted = inspect(directory, dng);
+        assert_eq!(inspect(directory, "debug.dng"), fitted);
+        let normal = decoded_jpeg(&directory.join("fit.jpg"));
+        assert_eq!(decoded_jpeg(&directory.join("debug-fit.jpg")), normal);
+
+        let fit_dir = directory.join("fit-report");
+        let fit = debug_report(&fit_dir);
+        assert_eq!(
+            fit["output_dimensions"],
+            serde_json::json!([normal.width(), normal.height()])
+        );
+        assert!(fit["alignment"]["selected_polarity"].is_string());
+        let selected = fit["alignment"]["selected_polarity"].as_str().unwrap();
+        let alignment = &fit["alignment"][selected];
+        assert!(
+            alignment["correspondences"].as_u64().unwrap()
+                >= alignment["inliers"].as_u64().unwrap()
+        );
+        assert!(
+            alignment["median_residual_reference_pixels"]
+                .as_f64()
+                .unwrap()
+                >= 0.0
+        );
+        assert_eq!(
+            fit["matrix"]["final_matrix"],
+            serde_json::json!(fitted.color.transform.input_adjustment_matrix)
+        );
+        assert!(fit["matrix"]["final_errors"]["mean_absolute_rgb"].is_number());
+        assert!(fit["matrix"]["final_errors"]["mean_oklab"].is_number());
+        assert!(fit["fitting"]["sample_pairs"].as_u64().unwrap() > 0);
+        assert!(!fit["fitting"]["candidates"].as_array().unwrap().is_empty());
+        assert_eq!(fit["matrix"]["status"] == "skipped", monochrome);
+        let preview = decoded_jpeg(&fit_dir.join("final.jpg"));
+        assert!(preview.width() <= 800);
+        for name in [
+            "aligned-source.jpg",
+            "reference.jpg",
+            "curve-only.jpg",
+            "difference.png",
+        ] {
+            assert_eq!(
+                image::open(fit_dir.join(name))
+                    .unwrap()
+                    .to_rgb8()
+                    .dimensions(),
+                preview.dimensions()
+            );
+        }
+        let matrix = fit_dir.join("matrix-candidate.jpg");
+        if monochrome {
+            assert!(!matrix.exists());
+        } else {
+            assert_eq!(decoded_jpeg(&matrix).dimensions(), preview.dimensions());
+        }
+
+        let embedded = fs::read(directory.join("debug.dng")).unwrap();
+        run(
+            directory,
+            &["render", "debug.dng", "--output", "render.jpg"],
+        );
+        run(
+            directory,
+            &[
+                "render",
+                "debug.dng",
+                "--output",
+                "debug-render.jpg",
+                "--debug-dir",
+                "render-report",
+            ],
+        );
+        assert_eq!(fs::read(directory.join("debug.dng")).unwrap(), embedded);
+        assert_eq!(decoded_jpeg(&directory.join("render.jpg")), normal);
+        assert_eq!(decoded_jpeg(&directory.join("debug-render.jpg")), normal);
+        let render_dir = directory.join("render-report");
+        let render = debug_report(&render_dir);
+        assert_eq!(render["output_dimensions"], fit["output_dimensions"]);
+        assert_eq!(render["geometry"], fit["geometry"]);
+        for stage in [
+            "decoding",
+            "retouching",
+            "gradients",
+            "geometry",
+            "curves_and_color_conversion",
+            "encoding",
+            "total",
+        ] {
+            assert!(render["timings_ms"][stage].is_number());
+        }
+        for key in ["alignment", "fitting", "matrix"] {
+            assert!(render.get(key).is_none());
+        }
+        assert!(!render_dir.join("difference.png").exists());
+        assert!(!render_dir.join("reference.jpg").exists());
+        assert!(decoded_jpeg(&render_dir.join("final.jpg")).width() <= 800);
+    }
+}
+
+#[test]
+fn diagnostics_refuse_existing_directories_even_with_force() {
+    let temp = with_fixtures(&["monochrome-negative.dng", "monochrome-reference.jpg"]);
+    let directory = temp.path();
+    let dng = "monochrome-negative.dng";
+    let reference = "monochrome-reference.jpg";
+    run(
+        directory,
+        &["fit", dng, reference, "--output", "original.jpg"],
+    );
+    let embedded = fs::read(directory.join(dng)).unwrap();
+    let debug = directory.join("debug");
+    fs::create_dir(&debug).unwrap();
+    fs::write(debug.join("report.json"), b"keep this report").unwrap();
+
+    for mut args in [vec!["fit", dng, reference], vec!["render", dng]] {
+        args.extend(["--debug-dir", "debug", "--force", "--output", "new.jpg"]);
+        run_failure(directory, &args);
+        assert_eq!(
+            fs::read(debug.join("report.json")).unwrap(),
+            b"keep this report"
+        );
+        assert_eq!(fs::read(directory.join(dng)).unwrap(), embedded);
+        assert!(!directory.join("new.jpg").exists());
+    }
+    run_failure(
+        directory,
+        &[
+            "fit",
+            dng,
+            reference,
+            "--force",
+            "--output",
+            "new.jpg",
+            "--debug-dir",
+            "new.jpg/report",
+        ],
+    );
+    assert!(!directory.join("new.jpg").exists());
+    assert_eq!(fs::read(directory.join(dng)).unwrap(), embedded);
+}
+
+#[test]
+fn diagnostics_report_failed_decoding_without_publishing_outputs() {
+    let temp = with_fixtures(&["monochrome-reference.jpg"]);
+    let directory = temp.path();
+    fs::write(directory.join("broken.dng"), b"broken").unwrap();
+    run_failure(
+        directory,
+        &[
+            "fit",
+            "broken.dng",
+            "monochrome-reference.jpg",
+            "--force",
+            "--debug-dir",
+            "reports/failed",
+        ],
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(directory.join("reports/failed/report.json")).unwrap())
+            .unwrap();
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot load the linear DNG")
+    );
+    assert_eq!(fs::read(directory.join("broken.dng")).unwrap(), b"broken");
+    assert!(!directory.join("broken.matched.jpg").exists());
+}
